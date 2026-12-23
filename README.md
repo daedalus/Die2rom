@@ -1,6 +1,7 @@
 # Die2RTL — image-to-circuit reverse-engineering prototype
 
 **Status:** research prototype, not a transistor extractor and not a claim of recovered RTL.
+The one exception is mask ROM contents; see [Read a mask ROM](#read-a-mask-rom).
 
 This version is an auditable image-analysis front end. It:
 1. loads a die photograph without resizing it, and levels it if it is tilted by 0.3° to 5°;
@@ -50,7 +51,47 @@ Outputs:
 - `tiles/`: enhanced tiles for inspection
 - `candidate.v`: safe RTL scaffold (no invented logic)
 
-Tests: `pip install pytest && python -m pytest`
+Tests: `pip install pytest && python -m pytest` (one test needs Icarus Verilog and is skipped
+without it)
+
+## Read a mask ROM
+
+If each programmed cell shows a visible mark, `die2rtl.rom` can read the bits and write a real
+Verilog ROM:
+
+```bash
+python -m die2rtl.rom die.jpg --box 3118 3221 2652 1554 --rows 64 --cols 128 --layout tms1000 --out runs/rom
+```
+
+You supply the box around the array, cut to within about a cell, and the number of rows and columns
+of bits. Ground lines between the bits are not counted. The reader places the grid, sorts the cells
+into marked and blank without any examples, and lists the cells it is unsure of.
+
+- `rom.v`: synchronous Verilog ROM; `rom.bin`: the same contents as bytes
+- `rom_bits.txt`: the bits as they lie on the die, 1 for a mark
+- `rom_overlay.png`: what was read; cyan is a mark, black a blank, magenta uncertain. **Always check it.**
+- `rom.json`: grid positions and the uncertain cells
+
+`--layout raw` (default) gives one word per physical row. `--layout tms1000` gives bytes in address
+order for the TMS1000 and TMS1100, using Sean Riddle's published bit map. `--invert` reads a mark as
+0. `--column-gap EVERY FIRST` says where ground lines sit, if you know (`16 8` on the TMS1000).
+
+How well it did, against electronic dumps made by Kevin Horton (Kevtris):
+
+| Chip | Photo | Wrong bits |
+|---|---|---|
+| TMS1000 M32018 | [Visual 6502](http://www.visual6502.org/images/pages/Texas_Instruments_TMS1000_die_shots.html), metal still on | 4 of 7168, all 4 listed as uncertain |
+| TMS1100 MP3438A | [Sean Riddle](https://www.seanriddle.com/tms1100.html), badly corroded | 2783 of 16384 (17%), a third of them listed as uncertain |
+
+The M32018 dump has its top bit stuck, so only 7 bits of each byte could be compared. Two separate
+photos of one Battleship die gave the same 8192 bits. In all, 18 photos of the same chip
+family, those two included, had no dump to compare with and were partly checked by eye: the grid fitted 17 of them unaided.
+On the other, Monkey See, half the columns are blank. The grid slipped there and moved about a
+quarter of the bits, until `--column-gap 16 8` was given. The tool now warns about such arrays.
+
+Limits: only the TMS1000 family has been tried. The uncertain list misses errors when a photo is
+badly damaged or the grid is wrong. A photo cannot show the contents of an EPROM or flash memory,
+which hold charge, not shapes.
 
 ## Important interpretation rules
 
