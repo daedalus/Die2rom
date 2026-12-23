@@ -1,0 +1,423 @@
+"""Read the bits of a mask ROM from a die photo and write them as Verilog.
+
+Works where each programmed cell shows a visible mark (a gate, contact or
+implant). It reads marks, so what a mark means electrically is the user's call.
+"""
+import argparse
+import json
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+N = 9                  # samples per patch side
+PATTERNS = 30          # leading appearance patterns used to tell cells apart
+UNSURE = 0.4           # |confidence| below this is reported; clean cells sit near 1
+ODD = 4.0              # a cell this many times less typical than the median is suspect
+DRIFT = 0.35           # cells may drift this far, in cells, from an even grid
+MAX_CELL = 24          # px; photos with larger cells are reduced first
+
+# TMS1000 family: which physical row holds each program-counter value, and
+# columns by bit then page (0-7, then 15-8). Published by Sean Riddle.
+_TMS_ROWS = [3, 4, 11, 12, 19, 20, 27, 28, 35, 36, 43, 44, 51, 52, 59, 60,
+             0, 7, 8, 15, 16, 23, 24, 31, 32, 39, 40, 47, 48, 55, 56, 63,
+             2, 5, 10, 13, 18, 21, 26, 29, 34, 37, 42, 45, 50, 53, 58, 61,
+             1, 6, 9, 14, 17, 22, 25, 30, 33, 38, 41, 46, 49, 54, 57, 62]
+
+
+def tms1000_bytes(bits):
+    """Reorder a TMS1000 (64 x 128) or TMS1100 (128 x 128) array into bytes."""
+    rows, cols = bits.shape
+    if cols != 128 or rows % 64:
+        raise ValueError("the tms1000 layout needs 128 columns and a multiple of 64 rows")
+    address = np.arange(rows * 16)
+    chapter, page, pc = address >> 10, (address >> 6) & 15, address & 63
+    row = chapter * 64 + np.array(_TMS_ROWS)[pc]
+    col = np.where(page < 8, page, 23 - page)
+    return sum(bits[row, col + 16 * b].astype(np.uint8) << b for b in range(8)).astype(np.uint8)
+
+
+def _place(profile, n, gap=None):
+    """Place n cells on a 1-D profile: an even pitch, plus an optional extra gap every
+    2^k cells (ground lines), then a small smooth drift. gap = (every, first)
+    fixes where the extra gaps are. Returns positions."""
+    length = len(profile)
+    p = (profile - profile.mean()) / max(float(profile.std()), 1e-9)
+    padded = np.r_[p, p[-1]]           # rounding may step one past the end
+    mean = length / n
+    i = np.arange(n)
+    starts = np.arange(0, 1.3 * mean, mean / 8)
+    best = (-np.inf, None)
+    groups = [(n, 0)] + [(2 ** e, k) for e in range(2, 12) if 2 ** e < n for k in range(2 ** e)]
+    if gap:
+        groups = [(gap[0], gap[0] - gap[1])]
+    for group, k in groups:
+        steps = (i + k) // group
+        steps = steps - steps[0]
+        for extra in (np.arange(0.15, 1.6, 0.15) if steps[-1] else [0.0]):
+            pitch = length / (n + extra * steps[-1])
+            pitches = np.arange(pitch * (1 - 1.6 / n), pitch * (1 + 0.6 / n), 0.15 * mean / n)
+            base = np.outer(pitches, i + extra * steps)
+            x = (base[None] + starts[:, None, None]).reshape(-1, n)
+            x = x[x[:, -1] <= length - 1]
+            if not len(x):
+                continue
+            value = padded[(x + 0.5).astype(np.int32)].mean(axis=1)
+            # Leaving out a strong line just past either end counts against the fit.
+            for beyond in (2 * x[:, 0] - x[:, 1], 2 * x[:, -1] - x[:, -2]):
+                inside = (beyond >= 0) & (beyond <= length - 1)
+                left_out = padded[(beyond.clip(0, length - 1) + 0.5).astype(np.int32)]
+                value -= np.where(inside, left_out.clip(0), 0) / n
+            j = int(value.argmax())
+            # An extra gap has to earn its place, but by less than one missed line costs.
+            total = value[j] - (0.3 / n if steps[-1] else 0)
+            if total > best[0]:
+                best = (total, x[j])
+    if best[1] is None:
+        raise ValueError("could not fit that many rows or columns; check --rows, --cols, --box")
+    x = best[1].round().astype(int)
+    reach = max(1, round(mean * DRIFT))
+    offsets = np.arange(-reach, reach + 1)
+    value = p[np.clip(x[:, None] + offsets, 0, length - 1)] - 0.5 * (offsets / mean) ** 2
+    # Best path of offsets, changing by at most one sample between cells.
+    cost, back = value[0].copy(), []
+    for v in value[1:]:
+        options = np.stack([np.r_[cost[1:], -np.inf], cost, np.r_[-np.inf, cost[:-1]]])
+        options[[0, 2]] -= 0.3
+        choice = options.argmax(axis=0)
+        back.append(1 - choice)
+        cost = options.max(axis=0) + v
+    j = int(cost.argmax())
+    path = [j]
+    for step in back[::-1]:
+        j += int(step[j])
+        path.append(j)
+    return np.clip(x + offsets[path[::-1]], 0, length - 1).astype(float)
+
+
+def _fit(profile, n, gap=None):
+    """_place on a profile reduced to about 10 samples per cell."""
+    if len(profile) < 4 * n:
+        raise ValueError("too few pixels per cell; at least 4 are needed")
+    factor = max(1.0, len(profile) / n / 10)
+    smooth = cv2.GaussianBlur(profile[None].astype(np.float32), (0, 0), max(0.6, 0.6 * factor))[0]
+    at = (np.arange(int(len(profile) / factor)) + 0.5) * factor - 0.5
+    return (_place(np.interp(at, np.arange(len(profile)), smooth), n, gap) + 0.5) * factor - 0.5
+
+
+def _patches(stack, xs, ys, cell):
+    """Sample an N x N patch, one cell wide, around every grid point: (cells, N, N, channels)."""
+    offsets = np.linspace(-0.5, 0.5, N) * cell
+    x = (np.asarray(xs)[:, None] + offsets).ravel().astype(np.float32)
+    y = (np.asarray(ys)[:, None] + offsets).ravel().astype(np.float32)
+    channels = [cv2.remap(stack[..., k], *np.meshgrid(x, y), cv2.INTER_LINEAR,
+                          borderMode=cv2.BORDER_REPLICATE) for k in range(stack.shape[2])]
+    out = np.stack(channels, axis=-1).reshape(len(ys), N, len(xs), N, -1)
+    return out.transpose(0, 2, 1, 3, 4).reshape(len(ys) * len(xs), N, N, -1)
+
+
+def _features(image, cell):
+    """Return image channels with shading removed; the last is a signed contrast."""
+    h, w = image.shape[:2]
+    pixels = image.astype(np.float32)
+    half = cv2.resize(image, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+
+    def difference(cells):
+        ground = cv2.medianBlur(half, min(255, int(cells * cell / 2) | 1))
+        ground = cv2.resize(ground, (w, h)).astype(np.float32)
+        return pixels - cv2.GaussianBlur(ground, (0, 0), cell)
+
+    near = difference(6)
+    odd = np.sqrt((near ** 2).sum(axis=2))
+    wide = cv2.GaussianBlur(near, (0, 0), max(0.6, 0.08 * cell))
+    _, axes = np.linalg.eigh(np.cov(wide.reshape(-1, 3)[::7].T))
+    contrast = (wide @ axes[:, -1]).astype(np.float32)
+    contrast -= np.median(contrast)
+    return np.dstack([near, cv2.GaussianBlur(odd, (0, 0), max(0.6, 0.08 * cell)), contrast])
+
+
+def _two_means(values):
+    low, high = np.percentile(values, [10, 90])
+    member = values > (low + high) / 2
+    for _ in range(30):
+        if member.all() or not member.any():
+            break
+        member = values > (values[member].mean() + values[~member].mean()) / 2
+    return member
+
+
+def _classify(stack, xs, ys, cell):
+    """Split cells in two by appearance, without examples.
+
+    Returns (spread, confidence, score, oddness): confidence is near +1 for marks and
+    -1 for blanks, spread is how far cells stray from those, score rates new patches,
+    and oddness is how unlike the rest of its own kind each cell looks (median 1).
+    """
+    raw = _patches(stack, xs, ys, cell)
+    middle = raw[:, 3:6, 3:6, -1].mean(axis=(1, 2))
+    raw = raw.reshape(len(raw), -1)
+    mean, scale = raw.mean(axis=0), raw.std(axis=0) + 1e-3
+    normal = (raw - mean) / scale
+    _, axes = np.linalg.eigh(np.cov(normal.T))
+    axes = axes[:, -PATTERNS:]
+    x = normal @ axes
+    best = None
+    for seed in (middle, x[:, -1], x[:, -2]):
+        member = _two_means(seed)
+        z = None
+        for _ in range(12):
+            if min(member.sum(), (~member).sum()) < max(8, 0.03 * len(member)):
+                z = None
+                break
+            a, b = x[~member], x[member]
+            within = (np.cov(a.T) * len(a) + np.cov(b.T) * len(b)) / len(x)
+            within += np.eye(len(within)) * 1e-3 * np.trace(within) / len(within)
+            weights = np.linalg.solve(within, b.mean(axis=0) - a.mean(axis=0))
+            z = x @ weights
+            low, high = z[~member].mean(), z[member].mean()
+            gain, center = 2 / (high - low), (low + high) / 2
+            z = gain * (z - center)
+            if ((z > 0) == member).all():
+                break
+            member = z > 0
+        if z is None or not 0 < member.sum() < len(member):
+            continue
+        spread = float(np.sqrt((z[member].var() * member.sum()
+                                + z[~member].var() * (~member).sum()) / len(z)))
+        if best is None or spread < best[0]:
+            sign = 1 if member.mean() < 0.5 else -1        # take marks to be the minority
+
+            def score(patches, w=axes @ weights, g=sign * gain, c=center):
+                return g * ((patches.reshape(len(patches), -1) - mean) / scale @ w - c)
+
+            best = (spread, sign * z.reshape(len(ys), len(xs)), score, member)
+    if best is None:
+        return None
+    oddness = np.empty(len(x))
+    for kind in (best[3], ~best[3]):
+        away = ((x[kind] - np.median(x[kind], axis=0)) ** 2
+                / (np.median(np.abs(x[kind] - np.median(x[kind], axis=0)), axis=0) ** 2 + 1e-9))
+        oddness[kind] = np.sqrt(away.mean(axis=1))
+        oddness[kind] /= np.median(oddness[kind])
+    return (*best[:3], oddness.reshape(len(ys), len(xs)))
+
+
+def _refit(score, stack, xs, ys, cell, axis, gap=None):
+    """Refit one axis to where cells are clear-cut and vary; empty strips never vary."""
+    along = stack.shape[axis]
+    n = len(ys) if axis == 0 else len(xs)
+    points = (np.arange(8 * n) + 0.5) * along / (8 * n) - 0.5
+    grid = (xs, points) if axis == 0 else (points, ys)
+    z = np.clip(score(_patches(stack, *grid, cell)), -1, 1).reshape(len(grid[1]), len(grid[0]))
+    other = 1 - axis
+    profile = np.abs(z).mean(axis=other) * z.std(axis=other)
+    return _fit(np.interp(np.arange(along), points, profile), n, gap)
+
+
+def _missed(score, stack, xs, ys, cell, share):
+    """Places the grid leaves out that still hold marks: past a side, or in a wide gap."""
+    found = []
+    for lines, axis, names in ((xs, 1, ("left", "right", "a column gap")),
+                               (ys, 0, ("top", "bottom", "a row gap"))):
+        gaps = np.diff(lines)
+        wide = np.nonzero(gaps > 1.5 * np.median(gaps))[0]
+        spots = [(names[0], 2 * lines[0] - lines[1]), (names[1], 2 * lines[-1] - lines[-2])]
+        spots += [(names[2], (lines[i] + lines[i + 1]) / 2) for i in wide]
+        for name, line in spots:
+            for at in (line - 0.2 * cell, line, line + 0.2 * cell):
+                if not 0.25 * cell <= at <= stack.shape[axis] - 1 - 0.25 * cell:
+                    continue
+                z = score(_patches(stack, *((xs, [at]) if axis == 0 else ([at], ys)), cell))
+                # Ground lines have a few contacts of their own, so ask for half the usual share.
+                if (z > UNSURE).mean() >= 0.5 * share and name not in found:
+                    found.append(name)
+    return found
+
+
+def read_bits(image, rows, cols, column_gap=None):
+    """Read a rows x cols array filling the image.
+
+    Returns (confidence, column x, row y, oddness, missed); confidence > 0 means a
+    mark, and missed lists places where the grid leaves marks out.
+    Several ways of finding the grid are tried. The one kept separates the cells
+    most cleanly while every column varies.
+    """
+    if min(rows, cols) < 4:
+        raise ValueError("at least 4 rows and 4 columns are needed")
+    if column_gap and not 1 <= column_gap[1] <= column_gap[0]:
+        raise ValueError("--column-gap needs 1 <= FIRST <= EVERY")
+    h, w = image.shape[:2]
+    cell = min(w / cols, h / rows)
+    if cell > MAX_CELL:
+        factor = MAX_CELL / cell
+        small = cv2.resize(image, None, fx=factor, fy=factor, interpolation=cv2.INTER_AREA)
+        z, xs, ys, odd, missed = read_bits(small, rows, cols, column_gap)
+        return z, (xs + 0.5) / factor - 0.5, (ys + 0.5) / factor - 0.5, odd, missed
+    stack = _features(image, cell)
+    contrast, odd = stack[..., -1], stack[..., -2]
+
+    def distinct(profiles, n, gap=None):
+        found = []
+        for profile in profiles:
+            at = _fit(profile, n, gap)
+            if all(np.abs(at - other).max() > 0.12 * cell for other in found):
+                found.append(at)
+        return found
+
+    tries = []
+    for ys in distinct([np.maximum(contrast, 0).std(axis=1), np.maximum(-contrast, 0).std(axis=1),
+                        contrast.std(axis=1), odd.mean(axis=1)], rows):
+        reach = int(0.2 * cell)
+        near = np.unique(np.clip(ys.astype(int)[:, None] + np.arange(-reach, reach + 1), 0, h - 1))
+        band = contrast[near]
+        for xs in distinct([np.maximum(band, 0).mean(axis=0), np.maximum(-band, 0).mean(axis=0),
+                            -np.abs(np.gradient(band, axis=1)).mean(axis=0),
+                            band.std(axis=0), odd[near].mean(axis=0)], cols, column_gap):
+            result = _classify(stack, xs, ys, cell)
+            if result:
+                tries.append((result[0], result[2], xs, ys))
+    tries.sort(key=lambda t: t[0])
+    best = None
+    for _, score, xs, ys in tries[:3]:
+        for _ in range(3):
+            new_xs = _refit(score, stack, xs, ys, cell, 1, column_gap)
+            new_ys = _refit(score, stack, new_xs, ys, cell, 0)
+            moved = max(np.abs(new_xs - xs).max(), np.abs(new_ys - ys).max())
+            xs, ys = new_xs, new_ys
+            result = _classify(stack, xs, ys, cell)
+            if result is None:
+                break
+            spread, z, score, oddness = result
+            bounded = np.clip(z, -1, 1)
+            quality = (bounded.std(axis=0).mean() + bounded.std(axis=1).mean()) / 2 - spread
+            missed = _missed(score, stack, xs, ys, cell, (z > 0).mean())
+            quality -= 0.2 * len(missed)
+            if best is None or quality > best[0]:
+                best = (quality, z, xs, ys, oddness, missed)
+            if moved < 0.15 * cell:
+                break
+    if best is None:
+        raise ValueError("the cells do not fall into two kinds; is the box right?")
+    return best[1:]
+
+
+def verilog(words, width, note):
+    """A synchronous ROM holding the given integers."""
+    depth = len(words)
+    bits = max(1, (depth - 1).bit_length())
+    digits = (width + 3) // 4
+    lines = [f"// {line}" for line in note] + [
+        "module die2rtl_rom (",
+        "    input  wire clk,",
+        f"    input  wire [{bits - 1}:0] addr,",
+        f"    output reg  [{width - 1}:0] data",
+        ");",
+        "    always @(posedge clk)",
+        "        case (addr)",
+    ]
+    lines += [f"            {bits}'d{i}: data <= {width}'h{word:0{digits}x};"
+              for i, word in enumerate(words)]
+    lines += [f"            default: data <= {width}'d0;", "        endcase", "endmodule", ""]
+    return "\n".join(lines)
+
+
+def _overlay(image, z, doubt, xs, ys):
+    """Draw what was read: cyan = mark, black = blank, magenta = unsure."""
+    pitch = min(np.median(np.diff(xs)), np.median(np.diff(ys)))
+    scale = max(1, min(4, round(24 / pitch)))
+    radius = max(2, round(0.12 * pitch * scale))
+    out = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    for r, y in enumerate(ys):
+        for c, x in enumerate(xs):
+            color = ((255, 0, 255) if doubt[r, c] else
+                     (255, 255, 0) if z[r, c] > 0 else (0, 0, 0))
+            cv2.circle(out, (round(x * scale), round(y * scale)), radius, color, -1)
+    return out
+
+
+def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="raw",
+             column_gap=None):
+    image = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
+    if image is None:
+        raise ValueError(f"cannot read image: {image_path}")
+    h, w = image.shape[:2]
+    x, y, bw, bh = box or (0, 0, w, h)
+    if min(x, y) < 0 or min(bw, bh) < 1 or x + bw > w or y + bh > h:
+        raise ValueError(f"--box must lie inside the {w} x {h} image")
+    crop = image[y:y + bh, x:x + bw]
+    z, xs, ys, oddness, missed = read_bits(crop, rows, cols, column_gap)
+    bits = (z > 0) ^ invert
+    doubt = (np.abs(z) < UNSURE) | (oddness > ODD)
+    unsure = np.argwhere(doubt)
+
+    note = ["Die2RTL ROM contents, read from a photo. Not verified against the chip.",
+            f"{rows} x {cols} cells, {len(unsure)} uncertain (see rom.json).",
+            f"A visible mark reads as {0 if invert else 1}."]
+    if layout == "tms1000":
+        data = tms1000_bytes(bits)
+        note.append("Address = chapter, page, program counter (TMS1000 family order).")
+        words, width = [int(v) for v in data], 8
+    else:
+        data = np.packbits(bits, axis=1)
+        note.append("Address = physical row, top first; leftmost column is the top bit.")
+        words, width = [int("".join("01"[int(b)] for b in row), 2) for row in bits], cols
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "rom_bits.txt").write_text(
+        "\n".join("".join("01"[int(b)] for b in row) for row in bits) + "\n")
+    (out_dir / "rom.bin").write_bytes(data.tobytes())
+    (out_dir / "rom.v").write_text(verilog(words, width, note))
+    cv2.imwrite(str(out_dir / "rom_overlay.png"), _overlay(crop, z, doubt, xs, ys))
+    report = {
+        "image": str(image_path), "box_xywh": [x, y, bw, bh], "rows": rows, "cols": cols,
+        "layout": layout, "mark_reads_as": 0 if invert else 1,
+        "share_of_marks": round(float((z > 0).mean()), 4),
+        "marks_missed": missed,
+        "blank_columns": int(((z > 0).mean(axis=0) < 0.05).sum()),
+        "uncertain_count": len(unsure),
+        "uncertain": [{"row": int(r), "col": int(c), "read": int(bits[r, c]),
+                       "confidence": round(abs(float(z[r, c])), 2),
+                       "oddness": round(float(oddness[r, c]), 1)} for r, c in unsure],
+        "column_x": [round(float(v) + x, 1) for v in xs],
+        "row_y": [round(float(v) + y, 1) for v in ys],
+    }
+    (out_dir / "rom.json").write_text(json.dumps(report, indent=2))
+    return bits, z, report
+
+
+def main():
+    p = argparse.ArgumentParser(description="Read mask ROM bits from a die photo")
+    p.add_argument("image", type=Path)
+    p.add_argument("--rows", type=int, required=True, help="rows of bits in the array")
+    p.add_argument("--cols", type=int, required=True, help="columns of bits, without ground lines")
+    p.add_argument("--box", type=int, nargs=4, metavar=("X", "Y", "W", "H"),
+                   help="the array in source px, cut to within a cell (default: whole image)")
+    p.add_argument("--column-gap", type=int, nargs=2, metavar=("EVERY", "FIRST"),
+                   help="where ground lines sit, if known: an extra gap every EVERY columns, the "
+                        "first after FIRST (16 8 on the TMS1000; default: found from the photo)")
+    p.add_argument("--out", type=Path, default=Path("die2rtl_rom"))
+    p.add_argument("--invert", action="store_true", help="read a mark as 0 instead of 1")
+    p.add_argument("--layout", choices=["raw", "tms1000"], default="raw",
+                   help="raw: one word per physical row; tms1000: bytes in address order")
+    args = p.parse_args()
+    try:
+        _, _, report = read_rom(args.image, args.out, args.rows, args.cols, args.box,
+                                args.invert, args.layout, args.column_gap)
+    except ValueError as error:
+        p.error(str(error))
+    total = args.rows * args.cols
+    print(f"read {total} bits, {report['uncertain_count']} uncertain; "
+          f"check {args.out / 'rom_overlay.png'}")
+    if report["marks_missed"]:
+        print(f"warning: the grid leaves out marks ({', '.join(report['marks_missed'])}); "
+              "check --rows, --cols and --box")
+    if report["blank_columns"] > 0.1 * args.cols and not args.column_gap:
+        print("warning: many columns are nearly blank, so the ground lines may be misplaced and "
+              "whole columns shifted; set --column-gap if you know the layout")
+    if report["uncertain_count"] > 0.05 * total:
+        print("warning: many uncertain bits; the grid or the photo is probably not good enough")
+
+
+if __name__ == "__main__":
+    main()
