@@ -17,6 +17,9 @@ WINDOWS_PER_SIDE = 24      # window size is about 1/24 of the longer image side
 WINDOW_RANGE = (48, 512)   # px
 MIN_LAG = 4                # px; shorter repeats are indistinguishable from blur
 LOW_CONTRAST_STD = 4.0     # grey levels; flatter windows get a score of 0
+MAX_TILT = 5.0             # degrees searched either side of level
+MIN_TILT = 0.3             # degrees; the estimate is only good to about 0.15
+SMALL_REGION = 0.01        # share of the image; wire buses can pass below this
 
 
 def _starts(length, tile, step):
@@ -32,6 +35,53 @@ def iter_tiles(image, tile, overlap):
     for y in _starts(h, tile, tile - overlap):
         for x in _starts(w, tile, tile - overlap):
             yield x, y, image[y:y + tile, x:x + tile]
+
+
+def estimate_tilt(image):
+    """Return the rotation in degrees that levels the die's wiring.
+
+    Row and column sums change most sharply when wires line up with the axes.
+    """
+    h, w = image.shape[:2]
+    scale = min(1.0, 1600 / max(h, w))
+    small = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    gray -= cv2.GaussianBlur(gray, (0, 0), 8)
+    h, w = gray.shape
+    # A disc keeps the content the same at every angle.
+    yy, xx = np.ogrid[:h, :w]
+    gray *= (yy - h / 2) ** 2 + (xx - w / 2) ** 2 < (0.45 * min(h, w)) ** 2
+
+    def sharpness(angle):
+        turned = cv2.warpAffine(gray, cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1), (w, h))
+        return sum(float((np.diff(turned.sum(axis)) ** 2).sum()) for axis in (0, 1))
+
+    coarse = max(np.arange(-MAX_TILT, MAX_TILT + 0.01, 0.25), key=sharpness)
+    return round(float(max(coarse + np.arange(-0.25, 0.26, 0.05), key=sharpness)), 2)
+
+
+def level(image, angle):
+    """Rotate by angle on an enlarged canvas; return (image, 2x3 matrix)."""
+    h, w = image.shape[:2]
+    matrix = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1)
+    cos, sin = abs(matrix[0, 0]), abs(matrix[0, 1])
+    new_w, new_h = int(np.ceil(w * cos + h * sin)), int(np.ceil(w * sin + h * cos))
+    matrix[:, 2] += (new_w - w) / 2, (new_h - h) / 2
+    return cv2.warpAffine(image, matrix, (new_w, new_h)), matrix
+
+
+def to_source(regions, matrix, shape):
+    """Convert region boxes from the leveled frame to source pixels, in place."""
+    h, w = shape
+    inverse = cv2.invertAffineTransform(matrix)
+    for r in regions:
+        x, y, rw, rh = r["bbox_xywh"]
+        box = np.array([[[x, y], [x + rw, y], [x + rw, y + rh], [x, y + rh]]], np.float64)
+        corners = np.rint(cv2.transform(box, inverse)[0]).astype(int)
+        x0, y0 = np.clip(corners.min(axis=0), 0, (w, h))
+        x1, y1 = np.clip(corners.max(axis=0), 0, (w, h))
+        r["bbox_xywh"] = [int(x0), int(y0), int(x1 - x0), int(y1 - y0)]
+        r["corners_xy"] = corners.tolist()
 
 
 def window_geometry(h, w):
@@ -160,6 +210,7 @@ def propose_regions(maps, size, stride, shape, threshold, min_area):
         regions.append({
             "bbox_xywh": [x, y, min(cw * stride, w - x), min(ch * stride, h - y)],
             "area_px": area,
+            "confidence": "normal" if area >= SMALL_REGION * h * w else "low",
             "bbox_fill": round(cells / (cw * ch), 3),
             "periodicity_score": round(float(member[:, 0].mean()), 4),
             "median_pitch_px": [int(np.median(member[:, 1])), int(np.median(member[:, 2]))],
@@ -172,7 +223,7 @@ def propose_regions(maps, size, stride, shape, threshold, min_area):
     return [{"id": f"region_{i:04d}", **r} for i, r in enumerate(regions)]
 
 
-def _write_overviews(image, maps, regions, size, stride, out_dir):
+def _write_overviews(image, maps, regions, size, stride, matrix, out_dir):
     h, w = image.shape[:2]
     scale = min(1600 / max(h, w), 1.0)
     dims = (max(1, round(w * scale)), max(1, round(h * scale)))
@@ -180,39 +231,55 @@ def _write_overviews(image, maps, regions, size, stride, out_dir):
 
     # Place each window's score at its centre; borders hold the nearest score.
     margin = (size - stride) / 2
-    xs = np.clip((np.arange(dims[0]) / scale - margin) / stride - 0.5, 0, maps.shape[1] - 1)
-    ys = np.clip((np.arange(dims[1]) / scale - margin) / stride - 0.5, 0, maps.shape[0] - 1)
-    gx, gy = np.meshgrid(xs.astype(np.float32), ys.astype(np.float32))
-    score = cv2.remap(maps[..., 0].copy(), gx, gy, cv2.INTER_LINEAR)
+    gx, gy = np.meshgrid(np.arange(dims[0]) / scale, np.arange(dims[1]) / scale)
+    lx = matrix[0, 0] * gx + matrix[0, 1] * gy + matrix[0, 2]
+    ly = matrix[1, 0] * gx + matrix[1, 1] * gy + matrix[1, 2]
+    lx = np.clip((lx - margin) / stride - 0.5, 0, maps.shape[1] - 1).astype(np.float32)
+    ly = np.clip((ly - margin) / stride - 0.5, 0, maps.shape[0] - 1).astype(np.float32)
+    score = cv2.remap(maps[..., 0].copy(), lx, ly, cv2.INTER_LINEAR)
     heat = cv2.applyColorMap((np.clip(score, 0, 1) * 255).astype(np.uint8),
                              cv2.COLORMAP_VIRIDIS)
     cv2.imwrite(str(out_dir / "periodicity.png"), cv2.addWeighted(small, 0.4, heat, 0.6, 0))
 
-    for r in regions:
-        x, y, rw, rh = (round(v * scale) for v in r["bbox_xywh"])
-        label = r["id"].removeprefix("region_").lstrip("0") or "0"
-        cv2.rectangle(small, (x, y), (x + rw, y + rh), (0, 0, 255), 3)
+    for i, r in enumerate(regions):
+        corners = np.rint(np.array(r["corners_xy"]) * scale).astype(np.int32)
+        normal = r["confidence"] == "normal"
+        cv2.polylines(small, [corners], True, (0, 0, 255) if normal else (0, 220, 255),
+                      3 if normal else 1, cv2.LINE_AA)
+        x, y = (int(v) for v in corners[0])
         for color, width in (((0, 0, 0), 5), ((255, 255, 255), 2)):
-            cv2.putText(small, label, (x + 6, y + 26), cv2.FONT_HERSHEY_SIMPLEX,
+            cv2.putText(small, str(i), (x + 6, y + 26), cv2.FONT_HERSHEY_SIMPLEX,
                         0.8, color, width, cv2.LINE_AA)
     cv2.imwrite(str(out_dir / "overview.png"), small)
 
 
 def analyze(image_path, out_dir, tile=1024, overlap=128, min_area=None,
-            threshold=0.35, save_tiles=True):
+            threshold=0.35, save_tiles=True, deskew=True):
+    """Analyze one die photo. min_area is in px, or a string like "1%"."""
     image_path, out_dir = Path(image_path), Path(out_dir)
     image = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
     if image is None:
         raise ValueError(f"Could not read image: {image_path}")
     h, w = image.shape[:2]
     if min_area is None:
-        min_area = h * w // 400     # 0.25 % of the image
+        min_area = "0.25%"
+    if isinstance(min_area, str) and min_area.endswith("%"):
+        min_area = float(min_area[:-1]) / 100 * h * w
+    min_area = int(min_area)
     tiles = iter_tiles(image, tile, overlap)
     first = next(tiles)             # rejects a bad tile/overlap before any work
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    maps, size, stride = periodicity_map(image, tile)
-    regions = propose_regions(maps, size, stride, (h, w), threshold, min_area)
+    tilt = estimate_tilt(image) if deskew else 0.0
+    leveled, matrix = image, np.eye(2, 3)
+    if abs(tilt) >= MIN_TILT:
+        leveled, matrix = level(image, tilt)
+    else:
+        tilt = 0.0
+    maps, size, stride = periodicity_map(leveled, tile)
+    regions = propose_regions(maps, size, stride, leveled.shape[:2], threshold, min_area)
+    to_source(regions, matrix, (h, w))
+    del leveled
 
     tile_count = 0
     if save_tiles:
@@ -226,12 +293,13 @@ def analyze(image_path, out_dir, tile=1024, overlap=128, min_area=None,
             cv2.imwrite(str(tile_dir / f"tile_{tile_count:05d}_x{x}_y{y}.png"), enhanced)
             tile_count += 1
 
-    _write_overviews(image, maps, regions, size, stride, out_dir)
+    _write_overviews(image, maps, regions, size, stride, matrix, out_dir)
     metadata = {
         "input": image_path.name,
         "width_px": w, "height_px": h,
         "tile_size": tile, "overlap": overlap, "tiles_written": tile_count,
         "window_px": size, "stride_px": stride,
+        "leveling_rotation_deg": tilt,
         "threshold": threshold, "min_area_px": min_area,
         "region_count": len(regions),
         "warning": "Regions are heuristic image structures, not verified circuit blocks.",
@@ -239,8 +307,9 @@ def analyze(image_path, out_dir, tile=1024, overlap=128, min_area=None,
     }
     (out_dir / "regions.json").write_text(json.dumps(metadata, indent=2) + "\n")
     (out_dir / "candidate.v").write_text(verilog_scaffold(regions))
-    print(f"Image: {w}x{h}; window: {size}px; tiles written: {tile_count}; "
-          f"candidate regions: {len(regions)}")
+    low = sum(r["confidence"] == "low" for r in regions)
+    print(f"Image: {w}x{h}; leveled by: {tilt} deg; window: {size}px; "
+          f"tiles written: {tile_count}; candidate regions: {len(regions)} ({low} low confidence)")
     print(f"Results: {out_dir.resolve()}")
     return metadata
 
