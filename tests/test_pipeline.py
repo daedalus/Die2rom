@@ -4,8 +4,8 @@ import cv2
 import numpy as np
 import pytest
 
-from die2rtl.pipeline import (analyze, estimate_tilt, iter_tiles, level, merge_coarse,
-                              periodicity_map)
+from die2rtl.pipeline import (analyze, estimate_tilt, find_regions, iter_tiles, level,
+                              merge_coarse, periodicity_map)
 
 ARRAY = (320, 256, 384, 320)   # x, y, w, h
 PITCH = (12, 16)
@@ -129,3 +129,42 @@ def test_merge_coarse():
     # A fragment gives way to the larger array around it.
     assert boxes(merge_coarse([left, crumb], [_box(190, 0, 80, 90)])) == [[190, 0, 80, 90],
                                                                          [0, 0, 40, 100]]
+
+
+def _maps(score=0.0):
+    m = np.zeros((90, 90, 4), np.float32)
+    m[..., 0], m[..., 1:3] = score, 20
+    return m
+
+
+def _find(maps, coarse=None):
+    coarse = _maps() if coarse is None else coarse
+    return find_regions(maps, coarse, 64, 16, (1488, 1488), 0.35, 5000)
+
+
+def test_faint_area_needs_width():
+    wide, narrow, dim = _maps(), _maps(), _maps(0.2)
+    wide[20:50, 20:50, 0] = 0.3
+    narrow[20:50, 20:26, 0] = 0.3
+    found = _find(wide)
+    assert [r["confidence"] for r in found] == ["faint"]
+    assert _find(narrow) == [] and _find(dim) == []
+    assert _find(_maps(), narrow) == []
+
+
+def test_faint_area_replaces_fragments_but_coarse_does_not():
+    even, fragment = _maps(), _maps()
+    even[20:50, 20:50, 0] = 0.3
+    # Scores just over the threshold, so blurring cannot widen it into a faint area.
+    fragment[30:38, 30:38, 0] = 0.37
+    both = np.maximum(even, fragment)
+    box = _find(fragment)[0]["bbox_xywh"]
+    assert [r["confidence"] for r in _find(both)] == ["faint"]
+    # Seen only by the coarse pass, the same faint area must not remove the box.
+    assert box in [r["bbox_xywh"] for r in _find(fragment, even)]
+
+
+def test_strong_region_is_not_graded_faint():
+    m = _maps()
+    m[20:50, 20:50, 0] = 0.5
+    assert [r["confidence"] for r in _find(m)] == ["normal"]

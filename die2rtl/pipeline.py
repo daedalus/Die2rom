@@ -20,6 +20,9 @@ LOW_CONTRAST_STD = 4.0     # grey levels; flatter windows get a score of 0
 MAX_TILT = 5.0             # degrees searched either side of level
 MIN_TILT = 0.3             # degrees; the estimate is only good to about 0.15
 SMALL_REGION = 0.01        # share of the image; wire buses can pass below this
+FAINT_MARGIN = 0.10        # how far below the threshold an even, wide area may score
+FAINT_CELLS = 9            # grid cells; the narrowest faint area accepted
+FAINT_CELLS_COARSE = 12    # the same for the quarter-resolution pass
 
 
 def _starts(length, tile, step):
@@ -206,33 +209,45 @@ def _overlap(a, b):
             * max(0, min(ay + ah, by + bh) - max(ay, by)))
 
 
-def merge_coarse(regions, coarse_regions):
+def merge_coarse(regions, coarse_regions, replace=True):
     """Add coarse regions that the finer ones do not already explain.
 
     A coarse region is dropped if finer boxes cover half of it. Otherwise it
-    replaces the fragments lying mostly inside it.
+    replaces the fragments lying mostly inside it, unless replace is False.
     """
     merged = list(regions)
     for c in coarse_regions:
         area = c["bbox_xywh"][2] * c["bbox_xywh"][3]
         if sum(_overlap(c, r) for r in merged) >= 0.5 * area:
             continue
-        merged = [r for r in merged
-                  if _overlap(c, r) < 0.5 * r["bbox_xywh"][2] * r["bbox_xywh"][3]]
+        if replace:
+            merged = [r for r in merged
+                      if _overlap(c, r) < 0.5 * r["bbox_xywh"][2] * r["bbox_xywh"][3]]
         merged.append(c)
     merged.sort(key=lambda r: -r["area_px"])
     return [{**r, "id": f"region_{i:04d}"} for i, r in enumerate(merged)]
 
 
-def propose_regions(maps, size, stride, shape, threshold, min_area):
-    """Group neighbouring high-scoring windows into candidate regions."""
+def propose_regions(maps, size, stride, shape, threshold, min_area,
+                    margin_below=0.0, min_cells=3, exclude=()):
+    """Group neighbouring high-scoring windows into candidate regions.
+
+    margin_below lowers the bar for joining a region. Regions whose mean score
+    is still under threshold are graded "faint". min_cells is the narrowest
+    area kept, in grid cells. Cells inside the exclude regions are ignored.
+    """
     h, w = shape
-    score = cv2.blur(maps[..., 0], (3, 3))
-    mask = (score >= threshold).astype(np.uint8)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=4)
     # A window speaks for the stride-sized cell at its centre.
     margin = (size - stride) // 2
+    score = cv2.blur(maps[..., 0], (3, 3))
+    mask = (score >= threshold - margin_below).astype(np.uint8)
+    for e in exclude:
+        x, y, ew, eh = e["bbox_xywh"]
+        c0, r0 = (x - margin) // stride, (y - margin) // stride
+        mask[r0:r0 + -(-eh // stride), c0:c0 + -(-ew // stride)] = 0
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((min_cells, min_cells), np.uint8),
+                            borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=4)
     regions = []
     for i in range(1, count):
         c, r, cw, ch, cells = (int(v) for v in stats[i])
@@ -241,12 +256,17 @@ def propose_regions(maps, size, stride, shape, threshold, min_area):
             continue
         x, y = c * stride + margin, r * stride + margin
         member = maps[labels == i]
+        mean_score = float(member[:, 0].mean())
+        if margin_below and mean_score < threshold:
+            confidence = "faint"
+        else:
+            confidence = "normal" if area >= SMALL_REGION * h * w else "low"
         regions.append({
             "bbox_xywh": [x, y, min(cw * stride, w - x), min(ch * stride, h - y)],
             "area_px": area,
-            "confidence": "normal" if area >= SMALL_REGION * h * w else "low",
+            "confidence": confidence,
             "bbox_fill": round(cells / (cw * ch), 3),
-            "periodicity_score": round(float(member[:, 0].mean()), 4),
+            "periodicity_score": round(mean_score, 4),
             "median_pitch_px": [int(np.median(member[:, 1])), int(np.median(member[:, 2]))],
             "intensity_std": round(float(member[:, 3].mean()), 2),
             "structure": "periodic_texture",
@@ -255,6 +275,27 @@ def propose_regions(maps, size, stride, shape, threshold, min_area):
         })
     regions.sort(key=lambda r: -r["area_px"])
     return [{"id": f"region_{i:04d}", **r} for i, r in enumerate(regions)]
+
+
+def find_regions(maps, coarse, size, stride, shape, threshold, min_area):
+    """Combine the passes: clear regions first, then wide areas that score lower.
+
+    Chance matches rarely stay above a lowered bar across a wide area, so width
+    stands in for the missing score.
+    """
+    def propose(m, smallest, **kwargs):
+        return propose_regions(m, size, stride, shape, threshold, smallest, **kwargs)
+
+    # A coarse window spans about 1/6 of the image side, so small finds mean little.
+    coarse_min = max(min_area, SMALL_REGION * shape[0] * shape[1])
+    regions = merge_coarse(propose(maps, min_area), propose(coarse, coarse_min))
+    # A faint area may replace fragments of the same array...
+    regions = merge_coarse(regions, propose(
+        maps, min_area, margin_below=FAINT_MARGIN, min_cells=FAINT_CELLS))
+    # ...but a coarse one is too blurred for that and only fills uncovered space.
+    return merge_coarse(regions, propose(
+        coarse, coarse_min, margin_below=FAINT_MARGIN, min_cells=FAINT_CELLS_COARSE,
+        exclude=regions), replace=False)
 
 
 def _write_overviews(image, maps, regions, size, stride, matrix, out_dir):
@@ -277,9 +318,9 @@ def _write_overviews(image, maps, regions, size, stride, matrix, out_dir):
 
     for i, r in enumerate(regions):
         corners = np.rint(np.array(r["corners_xy"]) * scale).astype(np.int32)
-        normal = r["confidence"] == "normal"
-        cv2.polylines(small, [corners], True, (0, 0, 255) if normal else (0, 220, 255),
-                      3 if normal else 1, cv2.LINE_AA)
+        color, width = {"normal": ((0, 0, 255), 3), "faint": ((255, 255, 0), 2),
+                        "low": ((0, 220, 255), 1)}[r["confidence"]]
+        cv2.polylines(small, [corners], True, color, width, cv2.LINE_AA)
         x, y = (int(v) for v in corners[0])
         for color, width in (((0, 0, 0), 5), ((255, 255, 255), 2)):
             cv2.putText(small, str(i), (x + 6, y + 26), cv2.FONT_HERSHEY_SIMPLEX,
@@ -312,11 +353,7 @@ def analyze(image_path, out_dir, tile=1024, overlap=128, min_area=None,
         tilt = 0.0
     maps, coarse, size, stride = periodicity_map(leveled, tile)
     shape = leveled.shape[:2]
-    regions = propose_regions(maps, size, stride, shape, threshold, min_area)
-    # A coarse window spans about 1/6 of the image side, so small finds mean little.
-    coarse_min = max(min_area, SMALL_REGION * shape[0] * shape[1])
-    regions = merge_coarse(
-        regions, propose_regions(coarse, size, stride, shape, threshold, coarse_min))
+    regions = find_regions(maps, coarse, size, stride, shape, threshold, min_area)
     better = coarse[..., 0] > maps[..., 0]
     maps[better] = coarse[better]   # the heatmap shows the best of all passes
     to_source(regions, matrix, (h, w))
@@ -348,9 +385,9 @@ def analyze(image_path, out_dir, tile=1024, overlap=128, min_area=None,
     }
     (out_dir / "regions.json").write_text(json.dumps(metadata, indent=2) + "\n")
     (out_dir / "candidate.v").write_text(verilog_scaffold(regions))
-    low = sum(r["confidence"] == "low" for r in regions)
+    low, faint = (sum(r["confidence"] == k for r in regions) for k in ("low", "faint"))
     print(f"Image: {w}x{h}; leveled by: {tilt} deg; window: {size}px; "
-          f"tiles written: {tile_count}; candidate regions: {len(regions)} ({low} low confidence)")
+          f"tiles written: {tile_count}; candidate regions: {len(regions)} ({low} low confidence, {faint} faint)")
     print(f"Results: {out_dir.resolve()}")
     return metadata
 
