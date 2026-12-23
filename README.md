@@ -13,6 +13,8 @@ This version is an auditable image-analysis front end. It:
 The window grid is global, so `--tile` affects memory and speed but never the regions found.
 A second pass at half resolution covers larger cells. A third at quarter resolution covers very
 large ones, and only adds a region where the finer passes explain less than half of it.
+Last, areas scoring up to 0.10 below `--threshold` are accepted if they are wide and unbroken
+(about a tenth of the longer image side). They are graded `faint`.
 
 ## Install
 
@@ -34,7 +36,7 @@ Options: `--threshold` (periodicity score needed to join a region, default 0.35)
 
 Outputs:
 - `overview.png`: downscaled overview (longest side 1600 px) with numbered candidate boxes;
-  thick red is normal confidence, thin yellow is low
+  thick red is normal confidence, thin yellow is low, cyan is faint
 - `periodicity.png`: heatmap of the periodicity score
 - `regions.json`: source-pixel coordinates, score, pitch and confidence for each region.
   On a leveled photo `corners_xy` is the exact box and `bbox_xywh` its upright bounds
@@ -60,6 +62,10 @@ Tests: `pip install pytest && python -m pytest`
   8 of 32 such regions were bent or diagonal wire buses, which look periodic along both axes;
   most of the rest were real repeats. `--min-area 1%` drops them all. The 1% line was chosen on
   those 18 photos.
+- Faint boxes are less certain than normal ones. Of 12 on the photos the rule was tuned on, 3 looked
+  wrong (two on the 74189, one on the microNOVA). On 14 later photos, all 6 lay on arrays, but
+  those are closely related TI chips. Arrays can still be missed, such as the large block on the
+  MicroVAX FPU, or only partly boxed, as on the CD2802.
 - Very large cells are located only roughly: a quarter-resolution window spans about 1/6 of the
   image side, so a box can overshoot the array or take in a narrow neighbour.
 - Top-layer metal can hide the cells beneath it, so a box may follow the metal pattern instead.
@@ -67,48 +73,81 @@ Tests: `pip install pytest && python -m pytest`
 
 ## Photos tried
 
-Regions found with default settings, by confidence. The 555 timers are controls: they have no
-arrays, so no regions is the right answer. There is no ground truth here; the boxes were only
+Regions found with default settings, by confidence. The analog chips (three 555s, LM308, LM185,
+TL084, TDA7000) are controls: they have no arrays, so no regions is the right answer. The TDA7000
+fails that with three low-confidence boxes. There is no ground truth here; the boxes were only
 checked by eye. The photos are not included, and each has its own license.
 
-| Photo | Size (px) | Normal | Low | Source |
-|---|---|---|---|---|
-| Intel 4004 | 670 × 488 | 3 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
-| Intel 8008 | 3565 × 2549 | 2 | 5 | [Ken Shirriff](https://www.righto.com/2016/12/die-photos-and-analysis-of_24.html) |
-| Intel 8080 | 5000 × 4359 | 2 | 1 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
-| Intel 8085A | 2938 × 2160 | 2 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
-| Intel 80186 | 2418 × 2160 | 1 | 5 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
-| Intel 80286 | 2179 × 2160 | 2 | 2 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
-| MOS 6502D, surface | 1500 × 1635 | 1 | 0 | [Visual6502 mirror](https://gmofishsauce.github.io/v6502demo/wiki/index.php-title-Photos_of_MOS_6502D.html) |
-| MOS 6502D, substrate | 1500 × 1635 | 1 | 2 | [Visual6502 mirror](https://gmofishsauce.github.io/v6502demo/wiki/index.php-title-Photos_of_MOS_6502D.html) |
-| Fujitsu MBL8742H | 2799 × 2160 | 2 | 1 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
-| AMD Am9080A | 2786 × 2160 | 3 | 1 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
-| AMD Am2901C | 2652 × 2790 | 1 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
-| Data General microNOVA | 3276 × 3052 | 3 | 1 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
-| AMD Am8088 | 5000 × 5323 | 6 | 3 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
-| Fairchild 68A00 | 10000 × 9655 | 1 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
-| AMD D87C51 | 10000 × 7157 | 2 | 3 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
-| Atmel AT89S51 (hazy, 1.05° tilt) | 4509 × 5497 | 0 | 1 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
-| Atmel ATtiny84A | 7022 × 7159 | 3 | 3 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
-| Atmel AT90CAN32 | 8530 × 7881 | 1 | 2 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
-| TI TMS1000, metal on | 2500 × 2460 | 4 | 2 | [Sean Riddle](https://seanriddle.com/decap.html) |
-| TI TMS1000, metal stripped | 2500 × 2460 | 4 | 5 | [Sean Riddle](https://seanriddle.com/decap.html) |
-| TI TMS0980 | 1829 × 2000 | 4 | 3 | [Sean Riddle](https://seanriddle.com/decap.html) |
-| TI TMC0271H | 2500 × 2350 | 3 | 2 | [Sean Riddle](https://seanriddle.com/decap.html) |
-| Motorola MC6805P2, metal stripped | 2000 × 2207 | 3 | 1 | [Sean Riddle](https://seanriddle.com/decap.html) |
-| Panasonic MN1400, metal stripped | 2000 × 1575 | 4 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
-| GI AY-3-8800-1 | 4000 × 4025 | 1 | 3 | [Sean Riddle](https://seanriddle.com/decap.html) |
-| TI SN76477 | 5000 × 4778 | 2 | 7 | [Sean Riddle](https://seanriddle.com/decap.html) |
-| 80C52 (Sound Blaster) | 2000 × 2007 | 2 | 1 | [Sean Riddle](https://seanriddle.com/decap.html) |
-| Creative CT1341 | 2000 × 1960 | 3 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
-| IBM 3274 chip | 4017 × 3997 | 2 | 11 | [Ken Shirriff](https://www.righto.com/) |
-| HP PHI | 7600 × 6250 | 2 | 2 | [Ken Shirriff](https://www.righto.com/) |
-| 555 timer, bipolar | 2044 × 1688 | 0 | 0 | [Ken Shirriff](https://www.righto.com/2016/02/555-timer-teardown-inside-worlds-most.html) |
-| 555 timer, early variant | 4544 × 4231 | 0 | 0 | [Ken Shirriff](https://www.righto.com/2022/01/silicon-die-teardown-look-inside-early.html) |
-| LMC555, CMOS | 800 × 764 | 0 | 0 | [Zeptobars via Ken Shirriff](https://www.righto.com/2016/04/teardown-of-cmos-555-timer-chip-how.html) |
+| Photo | Size (px) | Normal | Low | Faint | Source |
+|---|---|---|---|---|---|
+| Intel 4004 | 670 × 488 | 3 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Intel 8008 | 3565 × 2549 | 2 | 3 | 3 | [Ken Shirriff](https://www.righto.com/2016/12/die-photos-and-analysis-of_24.html) |
+| Intel 8080 | 5000 × 4359 | 2 | 1 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Intel 8085A | 2938 × 2160 | 2 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Intel 80186 | 2418 × 2160 | 1 | 5 | 1 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Intel 80286 | 2179 × 2160 | 2 | 2 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| MOS 6502D, surface | 1500 × 1635 | 1 | 0 | 0 | [Visual6502 mirror](https://gmofishsauce.github.io/v6502demo/wiki/index.php-title-Photos_of_MOS_6502D.html) |
+| MOS 6502D, substrate | 1500 × 1635 | 1 | 2 | 0 | [Visual6502 mirror](https://gmofishsauce.github.io/v6502demo/wiki/index.php-title-Photos_of_MOS_6502D.html) |
+| Fujitsu MBL8742H | 2799 × 2160 | 2 | 1 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| AMD Am9080A | 2786 × 2160 | 3 | 1 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| AMD Am2901C | 2652 × 2790 | 1 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Data General microNOVA | 3276 × 3052 | 3 | 1 | 1 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| AMD Am8088 | 5000 × 5323 | 6 | 3 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Fairchild 68A00 | 10000 × 9655 | 1 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| AMD D87C51 | 10000 × 7157 | 2 | 3 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Atmel AT89S51 (hazy, 1.05° tilt) | 4509 × 5497 | 0 | 1 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Atmel ATtiny84A | 7022 × 7159 | 3 | 3 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Atmel AT90CAN32 | 8530 × 7881 | 1 | 2 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| TI TMS1000, metal on | 2500 × 2460 | 4 | 2 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| TI TMS1000, metal stripped | 2500 × 2460 | 4 | 5 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| TI TMS0980 | 1829 × 2000 | 4 | 3 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| TI TMC0271H | 2500 × 2350 | 3 | 2 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| Motorola MC6805P2, metal stripped | 2000 × 2207 | 3 | 1 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| Panasonic MN1400, metal stripped | 2000 × 1575 | 4 | 0 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| GI AY-3-8800-1 | 4000 × 4025 | 1 | 3 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| TI SN76477 | 5000 × 4778 | 2 | 7 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| 80C52 (Sound Blaster) | 2000 × 2007 | 2 | 1 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| Creative CT1341 | 2000 × 1960 | 3 | 0 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| IBM 3274 chip | 4017 × 3997 | 2 | 10 | 1 | [Ken Shirriff](https://www.righto.com/) |
+| HP PHI | 7600 × 6250 | 2 | 2 | 0 | [Ken Shirriff](https://www.righto.com/) |
+| 555 timer, bipolar | 2044 × 1688 | 0 | 0 | 0 | [Ken Shirriff](https://www.righto.com/2016/02/555-timer-teardown-inside-worlds-most.html) |
+| 555 timer, early variant | 4544 × 4231 | 0 | 0 | 0 | [Ken Shirriff](https://www.righto.com/2022/01/silicon-die-teardown-look-inside-early.html) |
+| LMC555, CMOS | 800 × 764 | 0 | 0 | 0 | [Zeptobars via Ken Shirriff](https://www.righto.com/2016/04/teardown-of-cmos-555-timer-chip-how.html) |
+| TI CD2802 | 2000 × 1977 | 3 | 1 | 1 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| TI TP0320 | 2500 × 2517 | 3 | 2 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| TI TP0456 | 2500 × 3075 | 4 | 2 | 1 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| TI TMS1025 | 2000 × 2015 | 0 | 0 | 2 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| GI KR3600 | 2500 × 2135 | 4 | 1 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| NEC uCOM-4 | 2000 × 1823 | 1 | 0 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| National COP400 | 2000 × 1836 | 1 | 0 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| SCUS0488 | 3000 × 1721 | 2 | 0 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| Williams SC1 | 6928 × 6053 | 0 | 0 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| Harris HC55516 | 7000 × 6080 | 0 | 0 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| 74189 RAM | 1800 × 1761 | 2 | 2 | 2 | [Ken Shirriff](https://www.righto.com/) |
+| IBM token ring chip | 5819 × 5168 | 1 | 2 | 0 | [Ken Shirriff](https://www.righto.com/) |
+| DEC MicroVAX FPU | 2701 × 2160 | 4 | 3 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Analog Devices ADSP-2100A | 2678 × 2160 | 7 | 7 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| LM308 op-amp | 3020 × 2776 | 0 | 0 | 0 | [Ken Shirriff](https://www.righto.com/) |
+| LM185 voltage reference | 1800 × 1577 | 0 | 0 | 0 | [Ken Shirriff](https://www.righto.com/) |
+| TL084 op-amp, quarter die | 750 × 438 | 0 | 0 | 0 | [Ken Shirriff](https://www.righto.com/) |
+| TI TMS1000 family, Breakup | 2000 × 1719 | 3 | 2 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| TI CD2610 | 2000 × 1380 | 1 | 0 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| TI CD8011 | 2000 × 2348 | 3 | 1 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| TI, Coleco quarterback game (damaged) | 2000 × 2347 | 1 | 0 | 2 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| TI, Dark Tower | 2000 × 1645 | 4 | 4 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| TI, D&D game | 1798 × 2000 | 3 | 2 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| TI, Entex Jackpot | 2000 × 1640 | 3 | 1 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| TI, Little Professor 1976 (damaged) | 2000 × 1678 | 1 | 0 | 1 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| TI, Little Professor 1978 (damaged) | 2000 × 1485 | 1 | 1 | 1 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| TI, Math Marvel | 2500 × 2456 | 3 | 2 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| TI, Simon | 2000 × 1967 | 4 | 1 | 1 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| TI CD2705B, Speak & Read | 2000 × 1883 | 3 | 1 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| TI TMC0274 | 2500 × 2351 | 4 | 3 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| TI TMS0952 | 2000 × 2116 | 3 | 2 | 1 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| TDA7000 radio, labelled picture | 2265 × 1234 | 0 | 3 | 0 | [Ken Shirriff](https://www.righto.com/) |
 
 A stand-in image at the D8742's full size (13,730 × 17,792) ran in 268 s with 1.5 GB of RAM on
-4 cores, measured before leveling and the third pass were added. The D8742 photo itself has not been run yet.
+4 cores, measured before leveling and the later passes were added. The D8742 photo itself has not been run yet.
 
 ## Dataset attribution
 
