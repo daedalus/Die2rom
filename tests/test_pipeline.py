@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 import pytest
 
-from die2rtl.pipeline import (analyze, estimate_tilt, find_regions, iter_tiles, level,
+from die2rtl.pipeline import (analyze, estimate_tilt, find_regions, iter_tiles, lattice, level,
                               merge_coarse, normalize_colors, periodicity_map)
 
 ARRAY = (320, 256, 384, 320)   # x, y, w, h
@@ -193,3 +193,43 @@ def test_normalize_colors_removes_a_cast(die, tmp_path):
     tinted = (die * [0.5, 0.8, 1.0]).astype(np.uint8)
     meta = run(tinted, tmp_path, even_colors=True)
     assert meta["colors_normalized"] and meta["region_count"] == 1
+
+
+def test_half_empty_box_is_low():
+    m = _maps()
+    m[20:60, 20:30, 0] = m[50:60, 20:60, 0] = 0.6     # an L shape
+    assert [r["confidence"] for r in _find(m)] == ["low"]
+
+
+def _cells(noise, repeat=True):
+    """A 9 x 9 grid of 150 x 130 px cells full of random detail."""
+    rng = np.random.default_rng(1)
+    def cell():
+        return cv2.resize(rng.integers(0, 256, (26, 30), np.uint8), (150, 130),
+                          interpolation=cv2.INTER_NEAREST).astype(np.float32)
+    one = cell()
+    rows = [np.hstack([one if repeat else cell() for _ in range(9)]) for _ in range(9)]
+    grid = np.vstack(rows)
+    return np.clip(grid + rng.normal(0, noise, grid.shape), 0, 255).astype(np.uint8)
+
+
+def test_lattice_measures_cells_larger_than_a_window():
+    strength, px, py = lattice(_cells(40), 64)
+    assert strength > 0.35 and abs(px - 150) <= 3 and abs(py - 130) <= 3
+    assert lattice(_cells(40, repeat=False), 64)[0] < 0.25
+    assert lattice(np.full((400, 400), 90, np.uint8), 64)[0] == 0
+
+
+def test_agreeing_windows_need_a_lattice():
+    coarse = _maps(0.15)
+    coarse[..., 1:3] = np.random.default_rng(2).integers(4, 80, (90, 90, 2))
+    coarse[20:65, 20:65, 1:3] = 50
+    def find(tile):
+        image = np.random.default_rng(3).integers(0, 256, (1488, 1488), np.uint8)
+        image[250:1420, 130:1480] = tile
+        return find_regions(_maps(), coarse, 64, 16, image.shape, 0.35, 5000,
+                            cv2.merge([image] * 3))
+    found = find(_cells(20))
+    assert [r["confidence"] for r in found] == ["faint"]
+    assert abs(found[0]["median_pitch_px"][0] - 150) <= 3
+    assert find(_cells(20, repeat=False)) == []

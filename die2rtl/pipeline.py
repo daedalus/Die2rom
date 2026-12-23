@@ -23,6 +23,12 @@ SMALL_REGION = 0.01        # share of the image; wire buses can pass below this
 FAINT_MARGIN = 0.10        # how far below the threshold an even, wide area may score
 FAINT_CELLS = 9            # grid cells; the narrowest faint area accepted
 FAINT_CELLS_COARSE = 12    # the same for the quarter-resolution pass
+MIN_FILL = 0.5             # arrays are rectangles; emptier boxes are doubtful
+AGREE_CELLS = 21           # grid cells; neighbourhood whose windows vote on the pitch
+AGREE_SCORE = 0.10         # windows below this do not vote
+AGREE_GROW = 0.5           # share of agreeing votes needed to join an area
+AGREE_SEED = 0.7           # share some part of the area must reach
+LATTICE = 0.35             # repeat strength an agreeing area must show as a whole
 EDGE_GAP = 0.03            # share of the longer side; nearer than this touches the edge
 EDGE_DEPTH = 0.17          # regions at the edge that reach no deeper are likely pads
 
@@ -274,7 +280,8 @@ def propose_regions(maps, size, stride, shape, threshold, min_area,
         if margin_below and mean_score < threshold:
             confidence = "faint"
         else:
-            confidence = "normal" if area >= SMALL_REGION * h * w else "low"
+            solid = area >= SMALL_REGION * h * w and cells >= MIN_FILL * cw * ch
+            confidence = "normal" if solid else "low"
         regions.append({
             "bbox_xywh": [x, y, min(cw * stride, w - x), min(ch * stride, h - y)],
             "area_px": area,
@@ -289,6 +296,97 @@ def propose_regions(maps, size, stride, shape, threshold, min_area,
         })
     regions.sort(key=lambda r: -r["area_px"])
     return [{"id": f"region_{i:04d}", **r} for i, r in enumerate(regions)]
+
+
+def pitch_agreement(maps):
+    """Share of the windows around each cell that agree on its pitch, per cell.
+
+    The lower of the two axes counts. Chance peaks land on scattered pitches, so
+    wide agreement is evidence even where every single score is weak.
+    """
+    votes = maps[..., 0] >= AGREE_SCORE
+    axes = []
+    for axis in (1, 2):
+        pitch = maps[..., axis]
+        best = np.zeros(pitch.shape, np.float32)
+        for p in np.unique(pitch[votes]):
+            same = (votes & (np.abs(pitch - p) <= max(1.5, 0.05 * p))).astype(np.float32)
+            share = cv2.boxFilter(same, -1, (AGREE_CELLS, AGREE_CELLS),
+                                  borderType=cv2.BORDER_CONSTANT)
+            best = np.maximum(best, share)
+        axes.append(best)
+    return np.minimum(*axes)
+
+
+def lattice(gray, size):
+    """Return (strength, x pitch, y pitch) of the repeat across a whole area.
+
+    Unlike a window, this sees lags up to half the area, so it can measure cells
+    larger than any window can, and only a true array stays in step throughout.
+    """
+    scale = min(1.0, 512 / max(gray.shape))
+    small = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    flat = small.astype(np.float32)
+    flat -= cv2.GaussianBlur(flat, (0, 0), max(4, size * scale / 3))
+    limit = 3 * float(flat.std())
+    if limit < 1e-3:
+        return 0.0, 0, 0
+    flat = np.clip(flat, -limit, limit)
+    h, w = flat.shape
+
+    def correlate(patch):
+        spectrum = np.fft.rfft2(patch, (2 * h, 2 * w))
+        return np.fft.irfft2(np.abs(spectrum) ** 2, (2 * h, 2 * w))
+
+    acf = correlate(flat) / np.maximum(correlate(np.ones_like(flat)), 1)
+    acf /= acf[0, 0]
+    band = np.arange(-2, 3)
+    shortest = max(MIN_LAG, int(size * scale / 6))
+    found = []
+    for profile in (acf[band, :w // 2].max(axis=0), acf[:h // 2, band].max(axis=1)):
+        tail = profile[shortest:]
+        if len(tail) < 8:
+            return 0.0, 0, 0
+        rise = tail - np.median(tail)
+        # Multiples of the pitch peak too; take the first that is nearly as strong.
+        first = int(np.argmax(rise >= 0.8 * rise.max()))
+        first += int(np.argmax(rise[first:first + MIN_LAG]))
+        found.append((float(rise.max()), round((first + shortest) / scale)))
+    return min(found[0][0], found[1][0]), found[0][1], found[1][1]
+
+
+def agreeing_regions(image, coarse, size, stride, min_area):
+    """Find arrays of very large cells from windows that agree on a pitch."""
+    h, w = image.shape[:2]
+    margin = (size - stride) // 2
+    share = pitch_agreement(coarse)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(
+        (share >= AGREE_GROW).astype(np.uint8), connectivity=4)
+    regions = []
+    for i in range(1, count):
+        c, r, cw, ch, cells = (int(v) for v in stats[i])
+        member = labels == i
+        if cells * stride * stride < min_area or share[member].max() < AGREE_SEED:
+            continue
+        x, y = c * stride + margin, r * stride + margin
+        rw, rh = min(cw * stride, w - x), min(ch * stride, h - y)
+        crop = cv2.cvtColor(image[y:y + rh, x:x + rw], cv2.COLOR_BGR2GRAY)
+        strength, pitch_x, pitch_y = lattice(crop, size)
+        if strength < LATTICE:
+            continue
+        regions.append({
+            "bbox_xywh": [x, y, rw, rh],
+            "area_px": cells * stride * stride,
+            "confidence": "faint",
+            "bbox_fill": round(cells / (cw * ch), 3),
+            "periodicity_score": round(float(coarse[member][:, 0].mean()), 4),
+            "median_pitch_px": [pitch_x, pitch_y],
+            "intensity_std": round(float(coarse[member][:, 3].mean()), 2),
+            "structure": "periodic_texture",
+            "semantic_label": "unclassified_candidate",
+            "evidence_mode": "image_only",
+        })
+    return regions
 
 
 def grade_edges(regions, shape):
@@ -306,11 +404,12 @@ def grade_edges(regions, shape):
     return regions
 
 
-def find_regions(maps, coarse, size, stride, shape, threshold, min_area):
+def find_regions(maps, coarse, size, stride, shape, threshold, min_area, image=None):
     """Combine the passes: clear regions first, then wide areas that score lower.
 
     Chance matches rarely stay above a lowered bar across a wide area, so width
-    stands in for the missing score.
+    stands in for the missing score. Given the image, also look for arrays whose
+    cells are too large to score well in any window.
     """
     def propose(m, smallest, **kwargs):
         return propose_regions(m, size, stride, shape, threshold, smallest, **kwargs)
@@ -325,6 +424,9 @@ def find_regions(maps, coarse, size, stride, shape, threshold, min_area):
     regions = merge_coarse(regions, propose(
         coarse, coarse_min, margin_below=FAINT_MARGIN, min_cells=FAINT_CELLS_COARSE,
         exclude=regions), replace=False)
+    if image is not None:
+        regions = merge_coarse(
+            regions, agreeing_regions(image, coarse, size, stride, coarse_min))
     return grade_edges(regions, shape)
 
 
@@ -385,7 +487,8 @@ def analyze(image_path, out_dir, tile=1024, overlap=128, min_area=None,
         tilt = 0.0
     maps, coarse, size, stride = periodicity_map(leveled, tile)
     shape = leveled.shape[:2]
-    regions = find_regions(maps, coarse, size, stride, shape, threshold, min_area)
+    regions = find_regions(maps, coarse, size, stride, shape, threshold, min_area,
+                           leveled)
     better = coarse[..., 0] > maps[..., 0]
     maps[better] = coarse[better]   # the heatmap shows the best of all passes
     to_source(regions, matrix, (h, w))
