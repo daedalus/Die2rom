@@ -16,6 +16,16 @@ UNSURE = 0.4           # |confidence| below this is reported; clean cells sit ne
 ODD = 4.0              # a cell this many times less typical than the median is suspect
 DRIFT = 0.35           # cells may drift this far, in cells, from an even grid
 MAX_CELL = 24          # px; photos with larger cells are reduced first
+PAIR_CELL = 14         # px per column; photos of shared contacts are reduced to this first
+MAX_SLOPE = 0.03       # px per px; how far a photo of shared contacts may be tilted
+STRIPS = 32            # strips compared to find that slope
+STEP_SLACK = 0.15      # contacts may stray this share of the pitch from one to the next
+GAP_MAX = 7            # widest gap between contacts, in pitches
+GAP_COST = 0.5         # what a gap has to earn, in standard deviations of the profile
+EVEN_OUT = 6           # lines of contacts, either side, a line is rated against
+BAND = 24              # rows of contacts used to place the columns
+DRIFT_BLOCK = (6, 8)   # rows and columns of contacts that drift together, as in a stitched photo
+PAIR_DRIFT = 0.45      # how far a block may move from its neighbours, in pitches
 BLANK = 0.05            # a column with a smaller share of marks counts as nearly blank
 WORD_BITS = 8          # bits per word the layout solver assembles
 SOLVE_LIST = 10        # best solver candidates kept in rom.json
@@ -95,9 +105,21 @@ def tms0980_words(bits):
     return _gather(bits, row, _page_column(page), 9, 16)
 
 
+def myk82_words(bits):
+    """Reorder a Mykotronx MYK-82 array (256 x 544) into 32 bit words."""
+    _need("myk82", bits.shape == (256, 544), "256 rows and 544 columns")
+    # Every 32 columns of bits have a guard column on either side.
+    bits = bits[:, np.isin(np.arange(544) % 34, (0, 33), invert=True)]
+    address = np.arange(4096)
+    row, col = address >> 4, 15 - (address & 15)
+    return sum(bits[row, col + 16 * b].astype(np.uint32) << b for b in range(32))
+
+
 # Known chip orders: how to reorder the bits, and the word width.
 CHIP_LAYOUTS = {"tms1000": (tms1000_bytes, 8), "tms1400": (tms1400_bytes, 8),
-                "tms1700": (tms1700_bytes, 8), "tms0980": (tms0980_words, 9)}
+                "tms1700": (tms1700_bytes, 8), "tms0980": (tms0980_words, 9),
+                "myk82": (myk82_words, 32)}
+PAIR_LAYOUTS = ("myk82",)  # chips whose contacts each serve two bits
 
 
 def parse_known(text, word_bits=WORD_BITS):
@@ -312,14 +334,14 @@ def _two_means(values):
     return member
 
 
-def _classify(stack, xs, ys, cell):
-    """Split cells in two by appearance, without examples.
+def _classify(raw, shape, start=None):
+    """Split the cells of a grid of this shape in two by their patches, without examples.
 
     Returns (spread, confidence, score, oddness): confidence is near +1 for marks and
     -1 for blanks, spread is how far cells stray from those, score rates new patches,
     and oddness is how unlike the rest of its own kind each cell looks (median 1).
+    start may score the same patches already, to begin from.
     """
-    raw = _patches(stack, xs, ys, cell)
     middle = raw[:, 3:6, 3:6, -1].mean(axis=(1, 2))
     raw = raw.reshape(len(raw), -1)
     mean, scale = raw.mean(axis=0), raw.std(axis=0) + 1e-3
@@ -328,7 +350,8 @@ def _classify(stack, xs, ys, cell):
     axes = axes[:, -PATTERNS:]
     x = normal @ axes
     best = None
-    for seed in (middle, x[:, -1], x[:, -2]):
+    seeds = (middle, x[:, -1], x[:, -2]) if start is None else (start,)
+    for seed in seeds:
         member = _two_means(seed)
         z = None
         for _ in range(12):
@@ -356,7 +379,7 @@ def _classify(stack, xs, ys, cell):
             def score(patches, w=axes @ weights, g=sign * gain, c=center):
                 return g * ((patches.reshape(len(patches), -1) - mean) / scale @ w - c)
 
-            best = (spread, sign * z.reshape(len(ys), len(xs)), score, member)
+            best = (spread, sign * z.reshape(shape), score, member)
     if best is None:
         return None
     oddness = np.empty(len(x))
@@ -365,7 +388,7 @@ def _classify(stack, xs, ys, cell):
                 / (np.median(np.abs(x[kind] - np.median(x[kind], axis=0)), axis=0) ** 2 + 1e-9))
         oddness[kind] = np.sqrt(away.mean(axis=1))
         oddness[kind] /= np.median(oddness[kind])
-    return (*best[:3], oddness.reshape(len(ys), len(xs)))
+    return (*best[:3], oddness.reshape(shape))
 
 
 def _refit(score, stack, xs, ys, cell, axis, gap=None):
@@ -439,7 +462,7 @@ def read_bits(image, rows, cols, column_gap=None):
         for xs in distinct([np.maximum(band, 0).mean(axis=0), np.maximum(-band, 0).mean(axis=0),
                             -np.abs(np.gradient(band, axis=1)).mean(axis=0),
                             band.std(axis=0), odd[near].mean(axis=0)], cols, column_gap):
-            result = _classify(stack, xs, ys, cell)
+            result = _classify(_patches(stack, xs, ys, cell), (rows, cols))
             if result:
                 tries.append((result[0], result[2], xs, ys))
     tries.sort(key=lambda t: t[0])
@@ -450,7 +473,7 @@ def read_bits(image, rows, cols, column_gap=None):
             new_ys = _refit(score, stack, new_xs, ys, cell, 0)
             moved = max(np.abs(new_xs - xs).max(), np.abs(new_ys - ys).max())
             xs, ys = new_xs, new_ys
-            result = _classify(stack, xs, ys, cell)
+            result = _classify(_patches(stack, xs, ys, cell), (rows, cols))
             if result is None:
                 break
             spread, z, score, oddness = result
@@ -465,6 +488,202 @@ def read_bits(image, rows, cols, column_gap=None):
     if best is None:
         raise ValueError("the cells do not fall into two kinds; is the box right?")
     return best[1:]
+
+
+def _slope(response, limit=MAX_SLOPE):
+    """Shift per px across the image that makes the column sums sharpest, and those sums."""
+    h, w = response.shape
+    count = min(STRIPS, h)
+    strips = np.array([strip.mean(axis=0) for strip in np.array_split(response, count)])
+    middle = ((np.arange(count) + 0.5) / count - 0.5) * h
+    at = np.arange(w)
+    best = (-1.0, 0.0, None)
+    step = 0.5 / h                      # half a px from top to bottom
+    for slope in np.arange(-limit, limit + step, step):
+        profile = np.mean([np.interp(at + slope * m, at, s) for m, s in zip(middle, strips)], axis=0)
+        if profile.var() > best[0]:
+            best = (profile.var(), slope, profile)
+    return best[1], best[2]
+
+
+def _chain(profile, n, gaps):
+    """Place n contacts on a profile, one pitch apart or, with gaps, now and then further."""
+    length = len(profile)
+    # Stitching blurs some stretches, so rate each line against its neighbourhood.
+    near = EVEN_OUT * length / n
+    p = profile - cv2.GaussianBlur(profile[None], (0, 0), near)[0]
+    p /= np.sqrt(cv2.GaussianBlur(p[None] ** 2, (0, 0), near)[0]) + 1e-3 * p.std() + 1e-9
+    p = np.tanh(p)
+    # The pitch repeats most strongly; gaps can only make it shorter than the mean.
+    lags = np.arange(int((0.6 if gaps else 0.85) * length / n), int(1.05 * length / n) + 2)
+    pitch = lags[np.argmax([(p[lag:] * p[:-lag]).mean() for lag in lags])]
+    slack = max(1, round(STEP_SLACK * pitch))
+    steps = np.arange(pitch - slack, (GAP_MAX * pitch if gaps else pitch + slack) + 1)
+    cost = np.where(steps > pitch + slack, GAP_COST, 0.0)
+
+    # Best total for each place of the last contact, adding one contact at a time.
+    total, back = p.copy(), []
+    for _ in range(n - 1):
+        padded = np.r_[np.full(steps[-1], -np.inf), total]
+        options = np.stack([padded[steps[-1] - s:][:length] - c for s, c in zip(steps, cost)])
+        choice = options.argmax(axis=0)
+        back.append(steps[choice])
+        total = options[choice, np.arange(length)] + p
+    at = int(total.argmax())
+    if not np.isfinite(total[at]):
+        raise ValueError("could not fit that many rows or columns; check --rows, --cols, --box")
+    path = [at]
+    for step in back[::-1]:
+        at -= int(step[at])
+        path.append(at)
+    return np.array(path[::-1], float), float(pitch)
+
+
+def _sample(image, x, y):
+    return cv2.remap(image, x.astype(np.float32), y.astype(np.float32), cv2.INTER_LINEAR,
+                     borderMode=cv2.BORDER_REPLICATE)
+
+
+def _track(response, x, y, pitch, start):
+    """Follow contacts through a stitched photo, block by block, outward from row start."""
+    rows, cols = x.shape
+    row_blocks = np.array_split(np.arange(rows), max(1, rows // DRIFT_BLOCK[0]))
+    col_blocks = np.array_split(np.arange(cols), max(1, cols // DRIFT_BLOCK[1]))
+    reach = np.linspace(-PAIR_DRIFT, PAIR_DRIFT, N) * pitch
+    moves = np.array([(a, b) for a in reach for b in reach])
+    cost = 0.1 * response.std() * (moves ** 2).sum(axis=1) / pitch ** 2
+    shift = np.full((len(row_blocks), len(col_blocks), 2), np.nan)
+    first = min(range(len(row_blocks)), key=lambda i: abs(row_blocks[i].mean() - start))
+    order = sorted(np.ndindex(shift.shape[:2]), key=lambda b: (abs(b[0] - first), b))
+    for i, j in order:
+        # Start from where the neighbours already ended up.
+        near = shift[max(0, i - 1):i + 2, max(0, j - 1):j + 2].reshape(-1, 2)
+        near = near[~np.isnan(near[:, 0])]
+        guess = np.median(near, axis=0) if len(near) else np.zeros(2)
+        block = np.ix_(row_blocks[i], col_blocks[j])
+        # A coarse search first, then a finer one around its best place.
+        for step in (1, 2 / (N - 1)):
+            at = guess + moves * step
+            seen = _sample(response, x[block].ravel() + at[:, :1], y[block].ravel() + at[:, 1:])
+            guess = at[(seen.mean(axis=1) - cost * step ** 2).argmax()]
+        shift[i, j] = guess
+
+    # Blend the shifts from block to block.
+    down = np.interp(np.arange(rows), [b.mean() for b in row_blocks], np.arange(len(row_blocks)))
+    along = np.interp(np.arange(cols), [b.mean() for b in col_blocks], np.arange(len(col_blocks)))
+    along, down = np.meshgrid(along, down)
+    return (x + _sample(shift[..., 0].astype(np.float32), along, down),
+            y + _sample(shift[..., 1].astype(np.float32), along, down))
+
+
+def _contacts(response, rows, cols):
+    """Find a rows x cols grid of contacts. Returns x and y of each, and both pitches."""
+    h, w = response.shape
+    # Columns come from the band of rows where they are sharpest; elsewhere they may drift.
+    size = max(1, round(h * min(1.0, BAND / rows)))
+    bands = [(*_slope(response[top:top + size]), top) for top in range(0, h - size + 1, max(1, size // 2))]
+    lean, across, top = max(bands, key=lambda b: b[1].var())
+    middle = top + size / 2
+    fall, _ = _slope(response.T)
+    xs, pitch_x = _chain(across, cols, gaps=True)
+
+    # Wires around the array run along rows too, so look only for spots at those columns.
+    x, y = np.meshgrid(xs, np.arange(h))
+    x, y = x + lean * (y - middle), y + fall * (x - w / 2)
+    beside = (_sample(response, x - pitch_x / 2, y) + _sample(response, x + pitch_x / 2, y)) / 2
+    ys, pitch_y = _chain((_sample(response, x, y) - beside).mean(axis=1), rows, gaps=False)
+    x, y = np.meshgrid(xs, ys)
+    x, y = x + lean * (y - middle), y + fall * (x - w / 2)
+    x, y = _track(response, x, y, pitch_x, np.abs(ys - middle).argmin())
+    return x, y, pitch_x, pitch_y
+
+
+def _missed_contacts(response, x, y):
+    """Sides where a further row or column of contacts lies just past the grid."""
+    h, w = response.shape
+    usual = np.median(_sample(response, x, y))
+    half_x, half_y = np.median(np.diff(x, axis=1)) / 2, np.median(np.diff(y, axis=0)) / 2
+    found = []
+    for name, near, far in (("left", np.s_[:, 0], np.s_[:, 1]), ("right", np.s_[:, -1], np.s_[:, -2]),
+                            ("top", np.s_[0], np.s_[1]), ("bottom", np.s_[-1], np.s_[-2])):
+        at_x, at_y = 2 * x[near] - x[far], 2 * y[near] - y[far]
+        inside = (at_x >= 0) & (at_x <= w - 1) & (at_y >= 0) & (at_y <= h - 1)
+        if inside.mean() < 0.5:
+            continue
+        at_x, at_y = at_x[inside][None], at_y[inside][None]
+        # A wire along this side is as strong between the contacts; a contact is not.
+        aside, away = (0, half_y) if name in ("left", "right") else (half_x, 0)
+        seen = _sample(response, at_x, at_y) - (_sample(response, at_x - aside, at_y - away)
+                                                + _sample(response, at_x + aside, at_y + away)) / 2
+        if np.median(seen) > 0.5 * usual:
+            found.append(name)
+    return found
+
+
+def read_pairs(image, rows, cols):
+    """Read an array whose contacts each serve the bit above and the bit below.
+
+    There are rows / 2 + 1 rows of contacts; the outer halves of the first and last
+    hold no bits. Returns the same as read_bits, with the middle of each bit's row
+    and column as its position.
+    """
+    if rows < 4 or rows % 2 or cols < 4:
+        raise ValueError("--pairs needs an even number of rows, at least 4, and 4 columns")
+    h, w = image.shape[:2]
+    if min(w / cols, h / (rows // 2 + 1)) < 4:
+        raise ValueError("too few pixels per cell; at least 4 are needed")
+    if w / cols > PAIR_CELL:
+        factor = PAIR_CELL * cols / w
+        small = cv2.resize(image, None, fx=factor, fy=factor, interpolation=cv2.INTER_AREA)
+        z, xs, ys, odd, missed = read_pairs(small, rows, cols)
+        return z, (xs + 0.5) / factor - 0.5, (ys + 0.5) / factor - 0.5, odd, missed
+
+    # Contacts are dark spots; keep detail of about their size.
+    cell = w / cols
+    pixels = image.astype(np.float32)
+    green = pixels[..., 1]
+    spots = cv2.GaussianBlur(green, (0, 0), 0.35 * cell) - cv2.GaussianBlur(green, (0, 0), 0.17 * cell)
+    x, y, pitch_x, pitch_y = _contacts(spots, rows // 2 + 1, cols)
+    stack = pixels - cv2.GaussianBlur(pixels, (0, 0), 3 * cell)
+    stack = np.dstack([stack, stack.sum(axis=2)])
+
+    aside = np.linspace(-0.6, 0.6, N) * pitch_x
+    sides = []
+    for side, at in ((1, slice(0, -1)), (-1, slice(1, None))):
+        # Even bit rows lie below their contact, odd ones above the next.
+        away = side * np.linspace(0, 0.75, N) * pitch_y
+        px = (x[at][:, None, :, None] + aside).repeat(N, axis=1).reshape(-1, cols * N)
+        py = (y[at][:, None, :, None] + away[:, None, None]).repeat(N, axis=3).reshape(-1, cols * N)
+        raw = np.dstack([_sample(stack[..., k], px, py) for k in range(stack.shape[2])])
+        raw = raw.reshape(rows // 2, N, cols, N, -1).transpose(0, 2, 1, 3, 4).reshape(-1, N, N, 4)
+        sides.append(raw - np.median(raw, axis=0))
+
+    # Both sides are the same shape mirrored, so what one side finds must also sort the other.
+    # Start from each side in turn and keep the pair that separates best.
+    shape = (rows // 2, cols)
+    pairs = []
+    for lead in (0, 1):
+        one = _classify(sides[lead], shape)
+        two = one and _classify(sides[1 - lead], shape, one[2](sides[1 - lead]))
+        if two:
+            pairs.append((one, two) if lead == 0 else (two, one))
+    if not pairs:
+        raise ValueError("the cells do not fall into two kinds; is the box right?")
+    found = min(pairs, key=lambda pair: pair[0][0] + pair[1][0])
+    z, oddness = np.empty((rows, cols)), np.empty((rows, cols))
+    for k, result in enumerate(found):
+        z[k::2], oddness[k::2] = result[1], result[3]
+
+    # A mark must look alike above and below a contact; the rarer kind is the mark.
+    looks = [raw[found[k][1].ravel() > 0].mean(axis=0) - raw[found[k][1].ravel() < 0].mean(axis=0)
+             for k, raw in enumerate(sides)]
+    if (looks[0] * looks[1]).sum() < 0:
+        z[1::2] *= -1
+    if (z > 0).mean() > 0.5:
+        z *= -1
+    bit_y = np.empty((rows, cols))
+    bit_y[0::2], bit_y[1::2] = y[:-1] + 0.4 * pitch_y, y[1:] - 0.4 * pitch_y
+    return z, x[:-1].repeat(2, axis=0), bit_y, oddness, _missed_contacts(spots, x, y)
 
 
 def verilog(words, width, note):
@@ -487,28 +706,37 @@ def verilog(words, width, note):
     return "\n".join(lines)
 
 
+def _grid(xs, ys):
+    """Position of every cell, from one x per column and y per row or already per cell."""
+    return (xs, ys) if np.ndim(xs) == 2 else np.meshgrid(xs, ys)
+
+
 def _overlay(image, z, doubt, xs, ys):
     """Draw what was read: cyan = mark, black = blank, magenta = unsure."""
-    pitch = min(np.median(np.diff(xs)), np.median(np.diff(ys)))
+    xs, ys = _grid(xs, ys)
+    pitch = min(np.median(np.diff(xs, axis=1)), np.median(np.diff(ys, axis=0)))
     scale = max(1, min(4, round(24 / pitch)))
     radius = max(2, round(0.12 * pitch * scale))
     out = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-    for r, y in enumerate(ys):
-        for c, x in enumerate(xs):
-            color = ((255, 0, 255) if doubt[r, c] else
-                     (255, 255, 0) if z[r, c] > 0 else (0, 0, 0))
-            cv2.circle(out, (round(x * scale), round(y * scale)), radius, color, -1)
+    for (r, c), x in np.ndenumerate(xs):
+        color = ((255, 0, 255) if doubt[r, c] else
+                 (255, 255, 0) if z[r, c] > 0 else (0, 0, 0))
+        cv2.circle(out, (round(x * scale), round(ys[r, c] * scale)), radius, color, -1)
     return out
 
 
 def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="raw",
-             column_gap=None, known=None):
+             column_gap=None, known=None, pairs=False):
     # Check the known words and the array size before the slow read.
     if layout == "solve" and not known:
         raise ValueError("--layout solve needs --known")
     constraints = parse_known(known) if layout == "solve" else None
     if layout in CHIP_LAYOUTS:
         CHIP_LAYOUTS[layout][0](np.zeros((rows, cols), bool))
+    if layout in PAIR_LAYOUTS and not pairs:
+        raise ValueError(f"the {layout} layout needs --pairs")
+    if pairs and column_gap:
+        raise ValueError("--column-gap does not apply to --pairs, which finds gaps itself")
     image = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
     if image is None:
         raise ValueError(f"cannot read image: {image_path}")
@@ -517,7 +745,9 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
     if min(x, y) < 0 or min(bw, bh) < 1 or x + bw > w or y + bh > h:
         raise ValueError(f"--box must lie inside the {w} x {h} image")
     crop = image[y:y + bh, x:x + bw]
-    z, xs, ys, oddness, missed = read_bits(crop, rows, cols, column_gap)
+    z, xs, ys, oddness, missed = (read_pairs(crop, rows, cols) if pairs else
+                                  read_bits(crop, rows, cols, column_gap))
+    across, down = _grid(xs, ys)
     bits = (z > 0) ^ invert
     doubt = (np.abs(z) < UNSURE) | (oddness > ODD)
     unsure = np.argwhere(doubt)
@@ -528,10 +758,10 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
     if layout in CHIP_LAYOUTS:
         reorder, width = CHIP_LAYOUTS[layout]
         data = reorder(bits)
-        note.append(f"Address = chapter, page, program counter ({layout} order).")
+        note.append(f"Address = program order ({layout}).")
         words = [int(v) for v in data]
-        # Words wider than a byte take two bytes, high byte first, as in MAME's files.
-        data = data if width == 8 else data.astype(">u2")
+        # Words wider than a byte take two or four, high byte first, as in MAME's files.
+        data = data if width == 8 else data.astype(">u2" if width <= 16 else ">u4")
     elif layout == "solve":
         found = solve_layout(bits, constraints)
         data = found[0]["words"].astype(np.uint8)
@@ -553,7 +783,7 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
     blank = (z > 0).mean(axis=0) < BLANK
     report = {
         "image": str(image_path), "box_xywh": [x, y, bw, bh], "rows": rows, "cols": cols,
-        "layout": layout, "mark_reads_as": 0 if invert else 1,
+        "layout": layout, "pairs": pairs, "mark_reads_as": 0 if invert else 1,
         "share_of_marks": round(float((z > 0).mean()), 4),
         "marks_missed": missed,
         "blank_columns": int(blank.sum()),
@@ -562,8 +792,8 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
         "uncertain": [{"row": int(r), "col": int(c), "read": int(bits[r, c]),
                        "confidence": round(abs(float(z[r, c])), 2),
                        "oddness": round(float(oddness[r, c]), 1)} for r, c in unsure],
-        "column_x": [round(float(v) + x, 1) for v in xs],
-        "row_y": [round(float(v) + y, 1) for v in ys],
+        "column_x": [round(float(v) + x, 1) for v in across.mean(axis=0)],
+        "row_y": [round(float(v) + y, 1) for v in down.mean(axis=1)],
     }
     if layout == "solve":
         report.update({
@@ -590,15 +820,18 @@ def main():
     p.add_argument("--invert", action="store_true", help="read a mark as 0 instead of 1")
     p.add_argument("--layout", choices=["raw", *CHIP_LAYOUTS, "solve"], default="raw",
                    help="raw: one word per physical row; tms1000 (also TMS1100), tms1400 (also "
-                        "TMS1470, TMS1670), tms1700, tms0980 (also TMS1980, TMS0270; 9 bit): "
-                        "address order; solve: find the byte order from --known")
+                        "TMS1470, TMS1670), tms1700, tms0980 (also TMS1980, TMS0270; 9 bit), "
+                        "myk82 (with --pairs): address order; solve: find the byte order from --known")
+    p.add_argument("--pairs", action="store_true",
+                   help="each contact serves the bit above it and the bit below it (MYK-82); "
+                        "count guard columns in --cols")
     p.add_argument("--known", metavar="WORDS",
                    help="known bytes for --layout solve, comma separated: VALUE, ADDR:VALUE or "
                         "ADDR:VALUE:MASK (e.g. 0x31,0x10:0x80:0x80)")
     args = p.parse_args()
     try:
         _, _, report = read_rom(args.image, args.out, args.rows, args.cols, args.box,
-                                args.invert, args.layout, args.column_gap, args.known)
+                                args.invert, args.layout, args.column_gap, args.known, args.pairs)
     except ValueError as error:
         p.error(str(error))
     total = args.rows * args.cols
@@ -607,10 +840,10 @@ def main():
     if report["marks_missed"]:
         print(f"warning: the grid leaves out marks ({', '.join(report['marks_missed'])}); "
               "check --rows, --cols and --box")
-    if report["blank_columns"] > 0.1 * args.cols and not args.column_gap:
+    if report["blank_columns"] > 0.1 * args.cols and not (args.column_gap or args.pairs):
         print("warning: many columns are nearly blank, so the ground lines may be misplaced and "
               "whole columns shifted; set --column-gap if you know the layout")
-    elif report["blank_edge"] and not args.column_gap:
+    elif report["blank_edge"] and not (args.column_gap or args.pairs):
         print("warning: the first or last column is nearly blank, so the grid may start one column "
               "off; trim margins with --box")
     if args.layout == "solve":
