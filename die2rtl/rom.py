@@ -16,6 +16,7 @@ UNSURE = 0.4           # |confidence| below this is reported; clean cells sit ne
 ODD = 4.0              # a cell this many times less typical than the median is suspect
 DRIFT = 0.35           # cells may drift this far, in cells, from an even grid
 MAX_CELL = 24          # px; photos with larger cells are reduced first
+BLANK = 0.05            # a column with a smaller share of marks counts as nearly blank
 
 # TMS1000 family: which physical row holds each program-counter value, and
 # columns by bit then page (0-7, then 15-8). Published by Sean Riddle.
@@ -369,12 +370,14 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
     (out_dir / "rom.bin").write_bytes(data.tobytes())
     (out_dir / "rom.v").write_text(verilog(words, width, note))
     cv2.imwrite(str(out_dir / "rom_overlay.png"), _overlay(crop, z, doubt, xs, ys))
+    blank = (z > 0).mean(axis=0) < BLANK
     report = {
         "image": str(image_path), "box_xywh": [x, y, bw, bh], "rows": rows, "cols": cols,
         "layout": layout, "mark_reads_as": 0 if invert else 1,
         "share_of_marks": round(float((z > 0).mean()), 4),
         "marks_missed": missed,
-        "blank_columns": int(((z > 0).mean(axis=0) < 0.05).sum()),
+        "blank_columns": int(blank.sum()),
+        "blank_edge": bool(blank[0] or blank[-1]),
         "uncertain_count": len(unsure),
         "uncertain": [{"row": int(r), "col": int(c), "read": int(bits[r, c]),
                        "confidence": round(abs(float(z[r, c])), 2),
@@ -415,6 +418,9 @@ def main():
     if report["blank_columns"] > 0.1 * args.cols and not args.column_gap:
         print("warning: many columns are nearly blank, so the ground lines may be misplaced and "
               "whole columns shifted; set --column-gap if you know the layout")
+    elif report["blank_edge"] and not args.column_gap:
+        print("warning: the first or last column is nearly blank, so the grid may start one column "
+              "off; trim margins with --box")
     if report["uncertain_count"] > 0.05 * total:
         print("warning: many uncertain bits; the grid or the photo is probably not good enough")
 

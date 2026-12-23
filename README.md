@@ -84,10 +84,23 @@ How well it did, against electronic dumps made by Kevin Horton (Kevtris):
 | TMS1100 MP3438A | [Sean Riddle](https://www.seanriddle.com/tms1100.html), badly corroded | 2783 of 16384 (17%), a third of them listed as uncertain |
 
 The M32018 dump has its top bit stuck, so only 7 bits of each byte could be compared. Two separate
-photos of one Battleship die gave the same 8192 bits. In all, 18 photos of the same chip
-family, those two included, had no dump to compare with and were partly checked by eye: the grid fitted 17 of them unaided.
-On the other, Monkey See, half the columns are blank. The grid slipped there and moved about a
-quarter of the bits, until `--column-gap 16 8` was given. The tool now warns about such arrays.
+photos of one Battleship die gave the same 8192 bits. In all, 41 photos of full-size
+arrays from this chip family, those two included, had no dump to compare with and were partly
+checked by eye. They show where the grid can go wrong:
+
+- Monkey See uses only half its columns. The grid slipped and moved about a quarter of the bits
+  until `--column-gap 16 8` was given.
+- Seven photos had about two extra columns of margin on the left. Every one was misread until the
+  margin was cut off with `--box`; six gave a warning, and EVA-11 was silently one column off.
+
+The tool now warns about both. A useful check on a TMS1000 or TMS1100 ROM is its code: a load page
+instruction (`0x10` to `0x1F`) is nearly always followed, in program counter order, by a branch or
+call (`0x80` and up). That held for 100% of them on the M32018 and 34% on the corroded MP3438A. The
+other reads gave 73% to 100%, except Super Simon (57%) and XL 25 (60%), which are unexplained. Data
+tables lower the figure, and it cannot show whole pages in the wrong order.
+
+The TMS1700 has half the ROM and a different bit order that is not known here, so only its raw bits
+can be read.
 
 Limits: only the TMS1000 family has been tried. The uncertain list misses errors when a photo is
 badly damaged or the grid is wrong. A photo cannot show the contents of an EPROM or flash memory,

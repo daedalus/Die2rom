@@ -49,6 +49,15 @@ def test_warns_when_the_grid_leaves_marks_out():
     assert set(missed) & {"top", "bottom", "a row gap"}
 
 
+def test_reports_a_blank_edge_column(tmp_path):
+    bits = _bits(32, 64, seed=7)
+    for name, first in (("full", bits[:, 0]), ("blank", False)):
+        bits[:, 0] = first
+        cv2.imwrite(str(tmp_path / f"{name}.png"), _photo(bits))
+        *_, report = read_rom(tmp_path / f"{name}.png", tmp_path / name, 32, 64)
+        assert report["blank_edge"] == (name == "blank")
+
+
 def test_damaged_cells_are_reported():
     bits = _bits(32, 64, seed=5)
     photo = _photo(bits)
