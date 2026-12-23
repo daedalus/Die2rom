@@ -4,7 +4,8 @@ import cv2
 import numpy as np
 import pytest
 
-from die2rtl.pipeline import analyze, estimate_tilt, iter_tiles, level, periodicity_map
+from die2rtl.pipeline import (analyze, estimate_tilt, iter_tiles, level, merge_coarse,
+                              periodicity_map)
 
 ARRAY = (320, 256, 384, 320)   # x, y, w, h
 PITCH = (12, 16)
@@ -43,10 +44,13 @@ def test_bad_overlap_rejected(overlap):
 
 
 def test_tile_size_does_not_change_measurements(die):
-    die = die[200:560, 200:680]
-    whole = periodicity_map(die, 4096)[0]
+    die = die[200:600, 200:680]
+    maps, coarse = periodicity_map(die, 4096)[:2]
+    assert coarse.any()
     for tile in (100, 257, 512):
-        np.testing.assert_array_equal(periodicity_map(die, tile)[0], whole)
+        tiled = periodicity_map(die, tile)
+        np.testing.assert_array_equal(tiled[0], maps)
+        np.testing.assert_array_equal(tiled[1], coarse)
 
 
 def test_finds_array_and_pitch(die, tmp_path):
@@ -100,3 +104,28 @@ def test_min_area_share_and_confidence(die, tmp_path):
     meta = run(die, tmp_path, min_area="1%", save_tiles=False)
     assert meta["min_area_px"] == 1280 * 960 // 100
     assert [r["confidence"] for r in meta["regions"]] == ["normal"]
+
+
+def test_large_cells_are_found_by_the_coarse_pass(tmp_path):
+    rng = np.random.default_rng(1)
+    gray = cv2.resize(rng.integers(60, 190, (120, 160), np.uint8), (1280, 960),
+                      interpolation=cv2.INTER_NEAREST)
+    yy, xx = np.mgrid[:500, :600]
+    gray[230:730, 340:940] = np.where((xx % 50 < 25) & (yy % 50 < 25), 190, 70)
+    top = run(cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR), tmp_path, save_tiles=False)["regions"][0]
+    assert top["median_pitch_px"] == pytest.approx([50, 50], abs=4)
+    assert top["area_px"] > 0.6 * 500 * 600
+
+
+def _box(x, y, w, h):
+    return {"id": "", "bbox_xywh": [x, y, w, h], "area_px": w * h}
+
+
+def test_merge_coarse():
+    left, right, crumb = _box(0, 0, 40, 100), _box(60, 0, 40, 100), _box(200, 0, 10, 10)
+    boxes = lambda regions: [r["bbox_xywh"] for r in regions]
+    # Two arrays already found are not glued together.
+    assert boxes(merge_coarse([left, right], [_box(0, 0, 100, 100)])) == boxes([left, right])
+    # A fragment gives way to the larger array around it.
+    assert boxes(merge_coarse([left, crumb], [_box(190, 0, 80, 90)])) == [[190, 0, 80, 90],
+                                                                         [0, 0, 40, 100]]

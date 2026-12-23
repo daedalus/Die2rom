@@ -167,27 +167,61 @@ def _measure(image, tile, size, stride):
     return maps
 
 
-def periodicity_map(image, tile):
-    """Return (maps, window, stride); maps has shape (rows, cols, 4).
+def _measure_reduced(image, tile, size, stride, factor, grid):
+    """Measure a downscaled copy, sampled onto the full-resolution window grid."""
+    h, w = image.shape[0] // factor, image.shape[1] // factor
+    if min(h, w) < size:
+        return np.zeros((*grid, 4), np.float32)
+    reduced = cv2.resize(image[:h * factor, :w * factor], (w, h), interpolation=cv2.INTER_AREA)
+    maps = _measure(reduced, tile, size, stride)
+    maps[..., 1:3] *= factor        # pitches back to source px
+    # Match cells by the source position of their window centres.
+    pick = []
+    for n, m in zip(grid, maps.shape[:2]):
+        centre = (np.arange(n) * stride + size / 2) / factor
+        pick.append(np.clip(np.round((centre - size / 2) / stride), 0, m - 1).astype(int))
+    return maps[np.ix_(*pick)]
 
-    A second pass at half resolution covers repeats too long for the first.
-    Each cell keeps whichever pass scored higher.
+
+def periodicity_map(image, tile):
+    """Return (maps, coarse, window, stride); both maps have shape (rows, cols, 4).
+
+    maps keeps the better of a full- and a half-resolution pass. coarse is a
+    quarter-resolution pass for very large cells. It is kept apart because its
+    wide windows blur neighbouring arrays into one.
     """
-    h, w = image.shape[:2]
-    size, stride = window_geometry(h, w)
+    size, stride = window_geometry(*image.shape[:2])
     maps = _measure(image, tile, size, stride)
-    if min(h, w) // 2 >= size:
-        half = cv2.resize(image[:h // 2 * 2, :w // 2 * 2], (w // 2, h // 2),
-                          interpolation=cv2.INTER_AREA)
-        coarse = _measure(half, tile, size, stride)
-        coarse[..., 1:3] *= 2       # pitches back to source px
-        # Match cells by window centre: fine r*s + S/2, coarse 2*r*s + S.
-        pick = [np.clip(np.round((np.arange(n) - size / (2 * stride)) / 2), 0, m - 1).astype(int)
-                for n, m in zip(maps.shape[:2], coarse.shape[:2])]
-        coarse = coarse[np.ix_(*pick)]
-        better = coarse[..., 0] > maps[..., 0]
-        maps[better] = coarse[better]
-    return maps, size, stride
+    grid = maps.shape[:2]
+    half = _measure_reduced(image, tile, size, stride, 2, grid)
+    better = half[..., 0] > maps[..., 0]
+    maps[better] = half[better]
+    return maps, _measure_reduced(image, tile, size, stride, 4, grid), size, stride
+
+
+def _overlap(a, b):
+    ax, ay, aw, ah = a["bbox_xywh"]
+    bx, by, bw, bh = b["bbox_xywh"]
+    return (max(0, min(ax + aw, bx + bw) - max(ax, bx))
+            * max(0, min(ay + ah, by + bh) - max(ay, by)))
+
+
+def merge_coarse(regions, coarse_regions):
+    """Add coarse regions that the finer ones do not already explain.
+
+    A coarse region is dropped if finer boxes cover half of it. Otherwise it
+    replaces the fragments lying mostly inside it.
+    """
+    merged = list(regions)
+    for c in coarse_regions:
+        area = c["bbox_xywh"][2] * c["bbox_xywh"][3]
+        if sum(_overlap(c, r) for r in merged) >= 0.5 * area:
+            continue
+        merged = [r for r in merged
+                  if _overlap(c, r) < 0.5 * r["bbox_xywh"][2] * r["bbox_xywh"][3]]
+        merged.append(c)
+    merged.sort(key=lambda r: -r["area_px"])
+    return [{**r, "id": f"region_{i:04d}"} for i, r in enumerate(merged)]
 
 
 def propose_regions(maps, size, stride, shape, threshold, min_area):
@@ -276,8 +310,15 @@ def analyze(image_path, out_dir, tile=1024, overlap=128, min_area=None,
         leveled, matrix = level(image, tilt)
     else:
         tilt = 0.0
-    maps, size, stride = periodicity_map(leveled, tile)
-    regions = propose_regions(maps, size, stride, leveled.shape[:2], threshold, min_area)
+    maps, coarse, size, stride = periodicity_map(leveled, tile)
+    shape = leveled.shape[:2]
+    regions = propose_regions(maps, size, stride, shape, threshold, min_area)
+    # A coarse window spans about 1/6 of the image side, so small finds mean little.
+    coarse_min = max(min_area, SMALL_REGION * shape[0] * shape[1])
+    regions = merge_coarse(
+        regions, propose_regions(coarse, size, stride, shape, threshold, coarse_min))
+    better = coarse[..., 0] > maps[..., 0]
+    maps[better] = coarse[better]   # the heatmap shows the best of all passes
     to_source(regions, matrix, (h, w))
     del leveled
 
