@@ -96,7 +96,7 @@ writes them as a Verilog ROM.
 |------|---------|
 | `die2rtl/cli.py` | argparse entry point (`python -m die2rtl.cli IMAGE ...`) |
 | `die2rtl/pipeline.py` | Tiled die-photo analysis: tiling, tilt/leveling, periodicity map, region proposal, coarse/large-cell passes, confidence grading, output writing, Verilog scaffold |
-| `die2rtl/rom.py` | mask ROM reader (`python -m die2rtl.rom`): grid fit, bit classification, TI chip layouts, layout solver ported from zorrom, Verilog ROM |
+| `die2rtl/rom.py` | mask ROM reader (`python -m die2rtl.rom`): grid fit, bit classification, shared contacts (`--pairs`), chip layouts, layout solver ported from zorrom, Verilog ROM |
 | `die2rtl/__init__.py` | package version |
 | `tests/test_pipeline.py` | unit and integration tests over synthetic die images |
 | `tests/test_rom.py` | ROM reader and solver tests over synthetic arrays |

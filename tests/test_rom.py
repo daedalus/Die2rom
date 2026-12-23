@@ -6,8 +6,8 @@ import cv2
 import numpy as np
 import pytest
 
-from die2rtl.rom import (CHIP_LAYOUTS, ODD, UNSURE, parse_known, read_bits, read_rom,
-                         solve_layout, tms0980_words, tms1000_bytes, tms1400_bytes,
+from die2rtl.rom import (CHIP_LAYOUTS, ODD, PAIR_LAYOUTS, UNSURE, myk82_words, parse_known,
+                         read_bits, read_pairs, read_rom, solve_layout, tms0980_words, tms1000_bytes, tms1400_bytes,
                          tms1700_bytes, verilog)
 
 
@@ -131,8 +131,17 @@ def test_tms0980_layout():
     assert words[0] == 1 and words[15 * 128 + 1] == 0x100 and words[127] == 2
 
 
+def test_myk82_layout():
+    # Positions from two photos that agree with Travis Goodspeed's published dump.
+    bits = np.zeros((256, 544), bool)
+    bits[0, 16] = bits[1, 1] = bits[255, 542] = bits[:, 0] = True
+    words = myk82_words(bits)
+    assert len(words) == 4096 and np.count_nonzero(words) == 3
+    assert words[0] == 1 and words[31] == 1 and words[255 * 16] == 1 << 31
+
+
 SHAPES = {"tms1000": (64, 128), "tms1400": (128, 256), "tms1700": (32, 128),
-          "tms0980": (128, 144)}
+          "tms0980": (128, 144), "myk82": (256, 544)}
 
 
 @pytest.mark.parametrize("name", CHIP_LAYOUTS)
@@ -142,8 +151,10 @@ def test_chip_layout_uses_every_cell_once(name):
     cells = np.arange(shape[0] * shape[1]).reshape(shape)
     # Read each cell's number back one binary digit at a time.
     found = sum(((reorder(cells >> k & 1 > 0).astype(int)[:, None] >> np.arange(width)) & 1) << k
-                for k in range(16))
-    assert sorted(found.ravel()) == list(range(cells.size))
+                for k in range(18))
+    if name == "myk82":
+        cells = cells[:, (np.arange(544) % 34 > 0) & (np.arange(544) % 34 < 33)]   # no guards
+    assert sorted(found.ravel()) == sorted(cells.ravel())
 
 
 @pytest.mark.parametrize("name", CHIP_LAYOUTS)
@@ -302,3 +313,85 @@ def test_read_rom_solves_the_layout(tmp_path):
     assert saved["candidates"][0]["layout"] == report["solved_layout"]
     with pytest.raises(ValueError, match="--known"):
         read_rom(tmp_path / "die.png", tmp_path / "out", 32, 64, layout="solve")
+
+
+def _pair_photo(bits, pitch=11, gaps=(), tilt=0.0, seam=(0, 0), noise=6, seed=1):
+    """Draw contacts that each reach a wire above and below; a mark is a bridge to it."""
+    rows, cols = bits.shape
+    xs = 12 + np.arange(cols) * pitch + sum((np.arange(cols) >= g) * 9 for g in gaps)
+    ys = 16 + np.arange(rows // 2 + 1) * 20
+    image = np.full((ys[-1] + 16, xs[-1] + 12, 3), (70, 190, 240), float)
+    for y in ys[:-1]:
+        image[y + 9:y + 12] = (40, 110, 180)
+    for r, c in np.argwhere(bits):
+        y = ys[r // 2] + 3 if r % 2 == 0 else ys[r // 2 + 1] - 9
+        image[y:y + 7, xs[c] - 2:xs[c] + 3] = (50, 130, 200)
+    for y in ys:
+        for x in xs:
+            cv2.circle(image, (int(x), int(y)), 3, (20, 60, 120), -1)
+    h, w = image.shape[:2]
+    # The right half is another photo, stitched a little out of place.
+    image[:, w // 2:] = np.roll(image, seam, (1, 0))[:, w // 2:]
+    turn = cv2.getRotationMatrix2D((w / 2, h / 2), tilt, 1)
+    image = cv2.warpAffine(image, turn, (w, h), borderMode=cv2.BORDER_REPLICATE)
+    image += np.random.default_rng(seed).normal(0, noise, image.shape)
+    return np.clip(cv2.GaussianBlur(image, (0, 0), 1), 0, 255).astype(np.uint8)
+
+
+@pytest.mark.parametrize("change", [{}, {"gaps": (8, 16, 40)}, {"tilt": 0.4}, {"seam": (0, 4)},
+                                    {"pitch": 18}])
+def test_pairs_reads_shared_contacts(change):
+    bits = _bits(64, 64, seed=21, share=0.3)
+    z, xs, ys, _, missed = read_pairs(_pair_photo(bits, **change), 64, 64)
+    # A column of contacts cut by the seam cannot be read reliably.
+    assert ((z > 0) != bits).mean() <= (0.01 if "seam" in change else 0) and missed == []
+    assert xs.shape == ys.shape == bits.shape
+
+
+def test_pairs_does_not_read_plain_contacts():
+    # Contacts without a single bridge hold no bits, so nothing may be read as sure.
+    photo = _pair_photo(np.zeros((64, 64), bool))
+    try:
+        z, _, _, oddness, _ = read_pairs(photo, 64, 64)
+    except ValueError:
+        return
+    assert ((np.abs(z) < UNSURE) | (oddness > ODD)).mean() > 0.05      # the tool warns
+
+
+def test_pairs_warns_when_contacts_are_left_out():
+    photo = _pair_photo(_bits(64, 64, seed=22, share=0.3))
+    assert set(read_pairs(photo, 60, 64)[-1]) & {"top", "bottom"}
+    assert set(read_pairs(photo, 64, 62)[-1]) & {"left", "right"}
+
+
+def test_pairs_ignores_a_wire_past_the_array():
+    photo = _pair_photo(_bits(64, 64, seed=24, share=0.3))
+    photo = cv2.copyMakeBorder(photo, 0, 20, 0, 0, cv2.BORDER_REPLICATE)
+    photo[673:679] = (20, 60, 120)      # one contact pitch below the last row
+    assert read_pairs(photo, 64, 64)[-1] == []
+
+
+def test_pairs_rejects_bad_input(tmp_path):
+    flat = np.full((400, 400, 3), 90, np.uint8)
+    for rows, cols in ((63, 64), (2, 64), (64, 3), (64, 200), (32, 32)):
+        with pytest.raises(ValueError):
+            read_pairs(flat, rows, cols)
+    cv2.imwrite(str(tmp_path / "die.png"), flat)
+    with pytest.raises(ValueError, match="--pairs"):
+        read_rom(tmp_path / "die.png", tmp_path, 256, 544, layout="myk82")
+    with pytest.raises(ValueError, match="--column-gap"):
+        read_rom(tmp_path / "die.png", tmp_path, 32, 32, pairs=True, column_gap=(16, 8))
+
+
+def test_pairs_files_agree(tmp_path, monkeypatch):
+    bits = _bits(256, 544, seed=23)
+    cv2.imwrite(str(tmp_path / "die.png"), np.zeros((520, 1100, 3), np.uint8))
+    xs, ys = np.meshgrid(np.arange(544) * 2.0, np.arange(256) * 2.0)
+    read = (np.where(bits, 1.0, -1.0), xs, ys, np.ones(bits.shape), [])
+    monkeypatch.setattr("die2rtl.rom.read_pairs", lambda *_: read)
+    *_, report = read_rom(tmp_path / "die.png", tmp_path, 256, 544, layout="myk82", pairs=True)
+    words = myk82_words(bits)
+    assert (tmp_path / "rom.bin").read_bytes() == b"".join(int(w).to_bytes(4, "big") for w in words)
+    assert f"12'd4095: data <= 32'h{words[4095]:08x};" in (tmp_path / "rom.v").read_text()
+    assert len(report["column_x"]) == 544 and len(report["row_y"]) == 256
+    assert "myk82" in PAIR_LAYOUTS and (tmp_path / "rom_overlay.png").exists()

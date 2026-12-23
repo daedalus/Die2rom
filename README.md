@@ -80,11 +80,24 @@ into marked and blank without any examples, and lists the cells it is unsure of.
 | `tms1400` | TMS1400, TMS1470, TMS1670 | 128 × 256 | 8 bits |
 | `tms1700` | TMS1700 | 32 × 128 | 8 bits |
 | `tms0980` | TMS0980, TMS1980, TMS0270 | 128 × 144 | 9 bits |
+| `myk82` | Mykotronx MYK-82 (Fortezza), needs `--pairs` | 256 × 544 | 32 bits |
 
 The TMS1000 order is Sean Riddle's published bit map. The others were worked out from ROMs that match
-[MAME](https://www.mamedev.org/)'s checksums. In `rom.bin` a 9 bit word takes two bytes, high byte
-first. `--invert` reads a mark as 0. `--column-gap EVERY FIRST` says where ground lines sit, if you
-know (`16 8` on the TMS1000).
+[MAME](https://www.mamedev.org/)'s checksums. The MYK-82 order is
+[Travis Goodspeed's](https://github.com/travisgoodspeed/myk82rom). In `rom.bin` a 9 bit word takes two
+bytes and a 32 bit word four, high byte first. `--invert` reads a mark as 0. `--column-gap EVERY FIRST`
+says where ground lines sit, if you know (`16 8` on the TMS1000).
+
+On some chips every contact serves two bits, one above it and one below. Add `--pairs` for those:
+
+```bash
+python -m die2rtl.rom rom20x7.tif --box 270 400 6590 2360 --rows 256 --cols 544 --pairs --layout myk82 --out runs/myk82
+```
+
+`--rows` counts bits, so there is one more row of contacts than half of it. The reader finds gaps between
+columns itself and follows small steps where a photo was stitched. `--cols` includes guard columns that
+hold contacts; the MYK-82 has one on either side of every 32 columns, and its layout drops them. In
+`rom.json` the positions are then averages per row and column.
 
 `--layout solve --known 0x31,0x10:0x80:0x80` finds the byte order from a few bytes you expect,
 such as a first instruction. It tries every rotation and flip, inverted or not, with the five
@@ -102,6 +115,17 @@ How well it did, against electronic dumps made by Kevin Horton (Kevtris):
 | TMS1100 MP3438A | [Sean Riddle](https://www.seanriddle.com/tms1100.html), badly corroded | 2783 of 16384 (17%), a third of them listed as uncertain |
 
 The M32018 dump has its top bit stuck, so only 7 bits of each byte could be compared.
+
+Shared contacts (`--pairs`), against dumps published by the people who took the photos. Those dumps were
+read from photos too:
+
+| Chip | Photo | Wrong bits |
+|---|---|---|
+| Mykotronx MYK-82, first photo | [Travis Goodspeed](https://github.com/travisgoodspeed/myk82rom) | 64 of 131,072 |
+| Mykotronx MYK-82, second photo | the same | 269 of 131,072, about 200 of them in one row that a stitch cuts through |
+| Nintendo CIC 3195A, 64 × 96 | [neviksti](https://www.neviksti.com/CIC/3195A/), 30 tiles, stitched first | 44 of 6144 |
+
+Two bits of the MYK-82 dump are taken as errors in the dump, because both photos show the opposite.
 
 Another 57 reads of TI chips, two of them of one Battleship die, now have the SHA-1 of a MAME dump:
 
@@ -125,7 +149,8 @@ call (`0x80` and up). That held for 100% of them on the M32018 and 34% on the co
 confirmed ROMs gave 57% to 100%. Data tables lower the figure, and it cannot show whole pages in the
 wrong order. On the 9 bit chips, look for `0x080` to `0x08F` followed by `0x100` and up.
 
-Limits: apart from TI chips, only one NEC uCOM-4 has been read, and its bit order is not known here.
+Limits: apart from TI chips, only one NEC uCOM-4, the MYK-82 and the CIC 3195A have been read. The bit
+orders of the uCOM-4 and the 3195A are not known here.
 The orders of the TMS1500, TP0320 and TP0456 are not known either, so only their raw bits can be read.
 The uncertain list misses more errors when a photo is badly damaged or the grid is wrong. A photo
 cannot show the contents of an EPROM or flash memory, which hold charge, not shapes.
