@@ -11,7 +11,8 @@ This version is an auditable image-analysis front end. It:
 6. emits a deliberately conservative Verilog scaffold.
 
 The window grid is global, so `--tile` affects memory and speed but never the regions found.
-A second pass at half resolution covers cells too large for the first.
+A second pass at half resolution covers larger cells. A third at quarter resolution covers very
+large ones, and only adds a region where the finer passes explain less than half of it.
 
 ## Install
 
@@ -55,40 +56,59 @@ Tests: `pip install pytest && python -m pytest`
 - Cells finer than about 4 px are missed. The large ROM-like blocks on the 80186 and 80286
   photos below are examples; a higher-resolution photo is needed.
 - Neighbouring arrays can merge into one box, and one array can be split into several.
-- Regions under 1% of the image are marked low confidence. In the photos below, 8 of those 32
-  were bent or diagonal wire buses, which look periodic along both axes; most of the rest were
-  real repeats. `--min-area 1%` drops them all. The 1% line was chosen on these same photos.
+- Regions under 1% of the image are marked low confidence. In the first 18 photos below,
+  8 of 32 such regions were bent or diagonal wire buses, which look periodic along both axes;
+  most of the rest were real repeats. `--min-area 1%` drops them all. The 1% line was chosen on
+  those 18 photos.
+- Very large cells are located only roughly: a quarter-resolution window spans about 1/6 of the
+  image side, so a box can overshoot the array or take in a narrow neighbour.
 - Top-layer metal can hide the cells beneath it, so a box may follow the metal pattern instead.
 - The reported pitch may be a whole multiple of the true cell pitch.
 
 ## Photos tried
 
-Regions found with default settings, by confidence. There is no ground truth here; the boxes were only
+Regions found with default settings, by confidence. The 555 timers are controls: they have no
+arrays, so no regions is the right answer. There is no ground truth here; the boxes were only
 checked by eye. The photos are not included, and each has its own license.
 
 | Photo | Size (px) | Normal | Low | Source |
 |---|---|---|---|---|
 | Intel 4004 | 670 × 488 | 3 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
 | Intel 8008 | 3565 × 2549 | 2 | 5 | [Ken Shirriff](https://www.righto.com/2016/12/die-photos-and-analysis-of_24.html) |
-| Intel 8080 | 5000 × 4359 | 1 | 1 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Intel 8080 | 5000 × 4359 | 2 | 1 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
 | Intel 8085A | 2938 × 2160 | 2 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
 | Intel 80186 | 2418 × 2160 | 1 | 5 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
 | Intel 80286 | 2179 × 2160 | 2 | 2 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
 | MOS 6502D, surface | 1500 × 1635 | 1 | 0 | [Visual6502 mirror](https://gmofishsauce.github.io/v6502demo/wiki/index.php-title-Photos_of_MOS_6502D.html) |
-| MOS 6502D, substrate | 1500 × 1635 | 0 | 2 | [Visual6502 mirror](https://gmofishsauce.github.io/v6502demo/wiki/index.php-title-Photos_of_MOS_6502D.html) |
+| MOS 6502D, substrate | 1500 × 1635 | 1 | 2 | [Visual6502 mirror](https://gmofishsauce.github.io/v6502demo/wiki/index.php-title-Photos_of_MOS_6502D.html) |
 | Fujitsu MBL8742H | 2799 × 2160 | 2 | 1 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
-| AMD Am9080A | 2786 × 2160 | 2 | 3 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| AMD Am9080A | 2786 × 2160 | 3 | 1 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
 | AMD Am2901C | 2652 × 2790 | 1 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
-| Data General microNOVA | 3276 × 3052 | 2 | 1 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Data General microNOVA | 3276 × 3052 | 3 | 1 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
 | AMD Am8088 | 5000 × 5323 | 6 | 3 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
 | Fairchild 68A00 | 10000 × 9655 | 1 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
 | AMD D87C51 | 10000 × 7157 | 2 | 3 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
 | Atmel AT89S51 (hazy, 1.05° tilt) | 4509 × 5497 | 0 | 1 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
 | Atmel ATtiny84A | 7022 × 7159 | 3 | 3 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
 | Atmel AT90CAN32 | 8530 × 7881 | 1 | 2 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| TI TMS1000, metal on | 2500 × 2460 | 4 | 2 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| TI TMS1000, metal stripped | 2500 × 2460 | 4 | 5 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| TI TMS0980 | 1829 × 2000 | 4 | 3 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| TI TMC0271H | 2500 × 2350 | 3 | 2 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| Motorola MC6805P2, metal stripped | 2000 × 2207 | 3 | 1 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| Panasonic MN1400, metal stripped | 2000 × 1575 | 4 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| GI AY-3-8800-1 | 4000 × 4025 | 1 | 3 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| TI SN76477 | 5000 × 4778 | 2 | 7 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| 80C52 (Sound Blaster) | 2000 × 2007 | 2 | 1 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| Creative CT1341 | 2000 × 1960 | 3 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| IBM 3274 chip | 4017 × 3997 | 2 | 11 | [Ken Shirriff](https://www.righto.com/) |
+| HP PHI | 7600 × 6250 | 2 | 2 | [Ken Shirriff](https://www.righto.com/) |
+| 555 timer, bipolar | 2044 × 1688 | 0 | 0 | [Ken Shirriff](https://www.righto.com/2016/02/555-timer-teardown-inside-worlds-most.html) |
+| 555 timer, early variant | 4544 × 4231 | 0 | 0 | [Ken Shirriff](https://www.righto.com/2022/01/silicon-die-teardown-look-inside-early.html) |
+| LMC555, CMOS | 800 × 764 | 0 | 0 | [Zeptobars via Ken Shirriff](https://www.righto.com/2016/04/teardown-of-cmos-555-timer-chip-how.html) |
 
 A stand-in image at the D8742's full size (13,730 × 17,792) ran in 268 s with 1.5 GB of RAM on
-4 cores. The D8742 photo itself has not been run yet.
+4 cores, measured before leveling and the third pass were added. The D8742 photo itself has not been run yet.
 
 ## Dataset attribution
 
