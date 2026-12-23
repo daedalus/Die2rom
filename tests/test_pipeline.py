@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from die2rtl.pipeline import (analyze, estimate_tilt, find_regions, iter_tiles, level,
-                              merge_coarse, periodicity_map)
+                              merge_coarse, normalize_colors, periodicity_map)
 
 ARRAY = (320, 256, 384, 320)   # x, y, w, h
 PITCH = (12, 16)
@@ -168,3 +168,28 @@ def test_strong_region_is_not_graded_faint():
     m = _maps()
     m[20:50, 20:50, 0] = 0.5
     assert [r["confidence"] for r in _find(m)] == ["normal"]
+
+
+def test_shallow_regions_at_the_border_are_graded_edge():
+    pads, deep, inner = _maps(), _maps(), _maps()
+    pads[0:8, 20:60, 0] = 0.5      # a strip along the top
+    deep[0:40, 20:60, 0] = 0.5     # touches the border but reaches far in
+    inner[12:20, 20:60, 0] = 0.5   # the same strip away from the border
+    assert [[r["confidence"] for r in _find(m)] for m in (pads, deep, inner)] == [
+        ["edge"], ["normal"], ["normal"]]
+
+
+def test_normalize_colors_removes_a_cast(die, tmp_path):
+    ramp = np.dstack([np.tile(np.arange(256, dtype=np.uint8), (64, 1))] * 3)
+    yellow = (ramp * [0.4, 0.9, 1.0]).astype(np.uint8)
+    blue = (ramp * [1.0, 0.8, 0.5]).astype(np.uint8)
+    a, b = (normalize_colors(x).astype(int) for x in (yellow, blue))
+    assert np.abs(a - b).max() <= 6
+    assert np.abs(a[..., 0] - a[..., 2]).max() <= 6
+    flat = np.full((64, 64, 3), 90, np.uint8)
+    flat[::2] += 2
+    assert np.ptp(normalize_colors(flat)) <= 16
+
+    tinted = (die * [0.5, 0.8, 1.0]).astype(np.uint8)
+    meta = run(tinted, tmp_path, even_colors=True)
+    assert meta["colors_normalized"] and meta["region_count"] == 1

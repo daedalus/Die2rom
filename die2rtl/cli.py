@@ -15,9 +15,11 @@ def main():
                    help="periodicity score, 0-1, needed to join a region")
     p.add_argument("--no-tiles", action="store_true", help="do not write enhanced tile images")
     p.add_argument("--no-deskew", action="store_true", help="do not level tilted photos")
+    p.add_argument("--normalize-colors", action="store_true",
+                   help="even out a yellow or blue color cast before measuring")
     args = p.parse_args()
     analyze(args.image, args.out, args.tile, args.overlap, args.min_area,
-            args.threshold, not args.no_tiles, not args.no_deskew)
+            args.threshold, not args.no_tiles, not args.no_deskew, args.normalize_colors)
 
 if __name__ == "__main__":
     main()

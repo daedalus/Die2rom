@@ -23,6 +23,8 @@ SMALL_REGION = 0.01        # share of the image; wire buses can pass below this
 FAINT_MARGIN = 0.10        # how far below the threshold an even, wide area may score
 FAINT_CELLS = 9            # grid cells; the narrowest faint area accepted
 FAINT_CELLS_COARSE = 12    # the same for the quarter-resolution pass
+EDGE_GAP = 0.03            # share of the longer side; nearer than this touches the edge
+EDGE_DEPTH = 0.17          # regions at the edge that reach no deeper are likely pads
 
 
 def _starts(length, tile, step):
@@ -38,6 +40,18 @@ def iter_tiles(image, tile, overlap):
     for y in _starts(h, tile, tile - overlap):
         for x in _starts(w, tile, tile - overlap):
             yield x, y, image[y:y + tile, x:x + tile]
+
+
+def normalize_colors(image):
+    """Stretch each color channel to the full range, removing a yellow or blue cast."""
+    step = max(1, max(image.shape[:2]) // 1500)
+    curves = []
+    for channel in range(3):
+        low, high = np.percentile(image[::step, ::step, channel], (1, 99))
+        # The floor on the span keeps noise in a nearly flat channel from blowing up.
+        curve = (np.arange(256) - low) * 255 / max(high - low, 32)
+        curves.append(np.clip(curve, 0, 255).astype(np.uint8))
+    return cv2.LUT(image, np.stack(curves, axis=1).reshape(256, 1, 3))
 
 
 def estimate_tilt(image):
@@ -277,6 +291,21 @@ def propose_regions(maps, size, stride, shape, threshold, min_area,
     return [{"id": f"region_{i:04d}", **r} for i, r in enumerate(regions)]
 
 
+def grade_edges(regions, shape):
+    """Regrade shallow regions along the image border as "edge", in place.
+
+    Bond pads, their drivers and meshed power rails repeat, but are not arrays.
+    """
+    h, w = shape
+    for r in regions:
+        x, y, rw, rh = r["bbox_xywh"]
+        gap = min(x, y, w - x - rw, h - y - rh)
+        depth = min(x + rw, y + rh, w - x, h - y)
+        if gap <= EDGE_GAP * max(h, w) and depth <= EDGE_DEPTH * max(h, w):
+            r["confidence"] = "edge"
+    return regions
+
+
 def find_regions(maps, coarse, size, stride, shape, threshold, min_area):
     """Combine the passes: clear regions first, then wide areas that score lower.
 
@@ -293,9 +322,10 @@ def find_regions(maps, coarse, size, stride, shape, threshold, min_area):
     regions = merge_coarse(regions, propose(
         maps, min_area, margin_below=FAINT_MARGIN, min_cells=FAINT_CELLS))
     # ...but a coarse one is too blurred for that and only fills uncovered space.
-    return merge_coarse(regions, propose(
+    regions = merge_coarse(regions, propose(
         coarse, coarse_min, margin_below=FAINT_MARGIN, min_cells=FAINT_CELLS_COARSE,
         exclude=regions), replace=False)
+    return grade_edges(regions, shape)
 
 
 def _write_overviews(image, maps, regions, size, stride, matrix, out_dir):
@@ -319,7 +349,7 @@ def _write_overviews(image, maps, regions, size, stride, matrix, out_dir):
     for i, r in enumerate(regions):
         corners = np.rint(np.array(r["corners_xy"]) * scale).astype(np.int32)
         color, width = {"normal": ((0, 0, 255), 3), "faint": ((255, 255, 0), 2),
-                        "low": ((0, 220, 255), 1)}[r["confidence"]]
+                        "low": ((0, 220, 255), 1), "edge": ((255, 0, 255), 1)}[r["confidence"]]
         cv2.polylines(small, [corners], True, color, width, cv2.LINE_AA)
         x, y = (int(v) for v in corners[0])
         for color, width in (((0, 0, 0), 5), ((255, 255, 255), 2)):
@@ -329,12 +359,14 @@ def _write_overviews(image, maps, regions, size, stride, matrix, out_dir):
 
 
 def analyze(image_path, out_dir, tile=1024, overlap=128, min_area=None,
-            threshold=0.35, save_tiles=True, deskew=True):
+            threshold=0.35, save_tiles=True, deskew=True, even_colors=False):
     """Analyze one die photo. min_area is in px, or a string like "1%"."""
     image_path, out_dir = Path(image_path), Path(out_dir)
     image = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
     if image is None:
         raise ValueError(f"Could not read image: {image_path}")
+    if even_colors:
+        image = normalize_colors(image)
     h, w = image.shape[:2]
     if min_area is None:
         min_area = "0.25%"
@@ -378,6 +410,7 @@ def analyze(image_path, out_dir, tile=1024, overlap=128, min_area=None,
         "tile_size": tile, "overlap": overlap, "tiles_written": tile_count,
         "window_px": size, "stride_px": stride,
         "leveling_rotation_deg": tilt,
+        "colors_normalized": even_colors,
         "threshold": threshold, "min_area_px": min_area,
         "region_count": len(regions),
         "warning": "Regions are heuristic image structures, not verified circuit blocks.",
@@ -385,9 +418,10 @@ def analyze(image_path, out_dir, tile=1024, overlap=128, min_area=None,
     }
     (out_dir / "regions.json").write_text(json.dumps(metadata, indent=2) + "\n")
     (out_dir / "candidate.v").write_text(verilog_scaffold(regions))
-    low, faint = (sum(r["confidence"] == k for r in regions) for k in ("low", "faint"))
+    low, faint, edge = (sum(r["confidence"] == k for r in regions)
+                        for k in ("low", "faint", "edge"))
     print(f"Image: {w}x{h}; leveled by: {tilt} deg; window: {size}px; "
-          f"tiles written: {tile_count}; candidate regions: {len(regions)} ({low} low confidence, {faint} faint)")
+          f"tiles written: {tile_count}; candidate regions: {len(regions)} ({low} low confidence, {faint} faint, {edge} edge)")
     print(f"Results: {out_dir.resolve()}")
     return metadata
 
