@@ -72,9 +72,19 @@ into marked and blank without any examples, and lists the cells it is unsure of.
 - `rom_overlay.png`: what was read; cyan is a mark, black a blank, magenta uncertain. **Always check it.**
 - `rom.json`: grid positions and the uncertain cells
 
-`--layout raw` (default) gives one word per physical row. `--layout tms1000` gives bytes in address
-order for the TMS1000 and TMS1100, using Sean Riddle's published bit map. `--invert` reads a mark as
-0. `--column-gap EVERY FIRST` says where ground lines sit, if you know (`16 8` on the TMS1000).
+`--layout raw` (default) gives one word per physical row. These give words in address order:
+
+| `--layout` | Chips | Rows × columns | Word |
+|---|---|---|---|
+| `tms1000` | TMS1000, TMS1100 | 64 × 128, 128 × 128 | 8 bits |
+| `tms1400` | TMS1400, TMS1470, TMS1670 | 128 × 256 | 8 bits |
+| `tms1700` | TMS1700 | 32 × 128 | 8 bits |
+| `tms0980` | TMS0980, TMS1980, TMS0270 | 128 × 144 | 9 bits |
+
+The TMS1000 order is Sean Riddle's published bit map. The others were worked out from ROMs that match
+[MAME](https://www.mamedev.org/)'s checksums. In `rom.bin` a 9 bit word takes two bytes, high byte
+first. `--invert` reads a mark as 0. `--column-gap EVERY FIRST` says where ground lines sit, if you
+know (`16 8` on the TMS1000).
 
 `--layout solve --known 0x31,0x10:0x80:0x80` finds the byte order from a few bytes you expect,
 such as a first instruction. It tries every rotation and flip, inverted or not, with the five
@@ -82,7 +92,7 @@ column layouts of John McMaster's [zorrom](https://github.com/JohnDMcMaster/zorr
 writes the best to `rom.bin` and `rom.v`. `rom.json` lists the top candidates in zorrom's names.
 Each byte is `VALUE` (the next address), `ADDR:VALUE` or `ADDR:VALUE:MASK`. It warns unless exactly
 one layout matches every known bit; add bytes until it does. Scrambled orders such as the TMS1000's
-are not found this way. `rom_bits.txt` is also valid zorrom input.
+are not found this way; use the layouts above. `rom_bits.txt` is also valid zorrom input.
 
 How well it did, against electronic dumps made by Kevin Horton (Kevtris):
 
@@ -91,10 +101,18 @@ How well it did, against electronic dumps made by Kevin Horton (Kevtris):
 | TMS1000 M32018 | [Visual 6502](http://www.visual6502.org/images/pages/Texas_Instruments_TMS1000_die_shots.html), metal still on | 4 of 7168, all 4 listed as uncertain |
 | TMS1100 MP3438A | [Sean Riddle](https://www.seanriddle.com/tms1100.html), badly corroded | 2783 of 16384 (17%), a third of them listed as uncertain |
 
-The M32018 dump has its top bit stuck, so only 7 bits of each byte could be compared. Two separate
-photos of one Battleship die gave the same 8192 bits. In all, 41 photos of full-size
-arrays from this chip family, those two included, had no dump to compare with and were partly
-checked by eye. They show where the grid can go wrong:
+The M32018 dump has its top bit stuck, so only 7 bits of each byte could be compared.
+
+Another 57 reads of TI chips, two of them of one Battleship die, now have the SHA-1 of a MAME dump:
+
+- 5 were exact as read. The rest needed 1 to 30 bits changed, 339 of 761,856 bits (0.04%) in all.
+- 279 of the wrong bits were marks read as blank, mostly because dirt covered them.
+- The uncertain list missed 61 of the 339 (18%), so a bit that is not listed can still be wrong.
+- The changes were found by searching for the bits that make the checksum match, so reads with too
+  many errors are not counted here. At least 14 more did not match any dump.
+- Two photos of the same die are not a check: both Battleship reads had the same 8 wrong bits.
+
+Two ways the grid went wrong on these photos:
 
 - Monkey See uses only half its columns. The grid slipped and moved about a quarter of the bits
   until `--column-gap 16 8` was given.
@@ -104,16 +122,13 @@ checked by eye. They show where the grid can go wrong:
 The tool now warns about both. A useful check on a TMS1000 or TMS1100 ROM is its code: a load page
 instruction (`0x10` to `0x1F`) is nearly always followed, in program counter order, by a branch or
 call (`0x80` and up). That held for 100% of them on the M32018 and 34% on the corroded MP3438A. The
-other reads gave 73% to 100%, except Super Simon (57%) and XL 25 (60%), which are unexplained. Data
-tables lower the figure, and it cannot show whole pages in the wrong order.
+confirmed ROMs gave 57% to 100%. Data tables lower the figure, and it cannot show whole pages in the
+wrong order. On the 9 bit chips, look for `0x080` to `0x08F` followed by `0x100` and up.
 
-The TMS1700 has half the ROM and a different bit order that is not known here, so only its raw bits
-can be read. `--layout solve` finds it only if that order is one of the simple column layouts;
-this has not been tried.
-
-Limits: only the TMS1000 family has been tried. The uncertain list misses errors when a photo is
-badly damaged or the grid is wrong. A photo cannot show the contents of an EPROM or flash memory,
-which hold charge, not shapes.
+Limits: apart from TI chips, only one NEC uCOM-4 has been read, and its bit order is not known here.
+The orders of the TMS1500, TP0320 and TP0456 are not known either, so only their raw bits can be read.
+The uncertain list misses more errors when a photo is badly damaged or the grid is wrong. A photo
+cannot show the contents of an EPROM or flash memory, which hold charge, not shapes.
 
 ## Important interpretation rules
 

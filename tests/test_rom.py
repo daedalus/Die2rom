@@ -6,8 +6,9 @@ import cv2
 import numpy as np
 import pytest
 
-from die2rtl.rom import (ODD, UNSURE, parse_known, read_bits, read_rom, solve_layout,
-                         tms1000_bytes, verilog)
+from die2rtl.rom import (CHIP_LAYOUTS, ODD, UNSURE, parse_known, read_bits, read_rom,
+                         solve_layout, tms0980_words, tms1000_bytes, tms1400_bytes,
+                         tms1700_bytes, verilog)
 
 
 def _bits(rows, cols, seed=0, share=0.4):
@@ -101,6 +102,78 @@ def test_tms1000_layout():
     assert np.unpackbits(tms1000_bytes(_bits(128, 128))).sum() == _bits(128, 128).sum()
     with pytest.raises(ValueError):
         tms1000_bytes(np.zeros((32, 64), bool))
+
+
+def test_tms1400_layout():
+    # Positions from reads that match MAME's SHA-1, such as Dark Tower.
+    bits = np.zeros((128, 256), bool)
+    bits[3, 0] = bits[67, 254] = bits[3, 48] = True
+    data = tms1400_bytes(bits)
+    assert len(data) == 4096 and np.count_nonzero(data) == 3
+    assert data[0] == 1 and data[0xC00 + 9 * 64] == 0x80 and data[0x800] == 2
+
+
+def test_tms1700_layout():
+    # Positions from reads that match MAME's SHA-1, such as Pocket Repeat.
+    bits = np.zeros((32, 128), bool)
+    bits[3, 0] = bits[30, 13] = bits[3, 7 * 16 + 7] = True
+    data = tms1700_bytes(bits)
+    assert len(data) == 512 and np.count_nonzero(data) == 3
+    assert data[0] == 1 and data[2 * 64 + 63] == 1 and data[7 * 64] == 0x80
+
+
+def test_tms0980_layout():
+    # Positions from reads that match MAME's SHA-1, such as the TI-30.
+    bits = np.zeros((128, 144), bool)
+    bits[0, 0] = bits[3, 136] = bits[126, 16] = True
+    words = tms0980_words(bits)
+    assert len(words) == 2048 and np.count_nonzero(words) == 3
+    assert words[0] == 1 and words[15 * 128 + 1] == 0x100 and words[127] == 2
+
+
+SHAPES = {"tms1000": (64, 128), "tms1400": (128, 256), "tms1700": (32, 128),
+          "tms0980": (128, 144)}
+
+
+@pytest.mark.parametrize("name", CHIP_LAYOUTS)
+def test_chip_layout_uses_every_cell_once(name):
+    reorder, width = CHIP_LAYOUTS[name]
+    shape = SHAPES[name]
+    cells = np.arange(shape[0] * shape[1]).reshape(shape)
+    # Read each cell's number back one binary digit at a time.
+    found = sum(((reorder(cells >> k & 1 > 0).astype(int)[:, None] >> np.arange(width)) & 1) << k
+                for k in range(16))
+    assert sorted(found.ravel()) == list(range(cells.size))
+
+
+@pytest.mark.parametrize("name", CHIP_LAYOUTS)
+def test_chip_layout_rejects_other_arrays(name):
+    rows, cols = SHAPES[name]
+    for shape in ((rows, cols - 1), (rows - 1, cols), (cols, rows + 1), (0, cols)):
+        with pytest.raises(ValueError, match=name):
+            CHIP_LAYOUTS[name][0](np.zeros(shape, bool))
+
+
+def test_nine_bit_words_in_the_files(tmp_path, monkeypatch):
+    bits = _bits(128, 144, seed=11)
+    cv2.imwrite(str(tmp_path / "die.png"), np.zeros((1280, 1440, 3), np.uint8))
+    # The photo reader has its own tests; hand over a clean read here.
+    read = (np.where(bits, 1.0, -1.0), np.arange(144) * 10, np.arange(128) * 10,
+            np.ones(bits.shape), [])
+    monkeypatch.setattr("die2rtl.rom.read_bits", lambda *_: read)
+    read_rom(tmp_path / "die.png", tmp_path, 128, 144, layout="tms0980")
+    words = tms0980_words(bits)
+    data = (tmp_path / "rom.bin").read_bytes()
+    assert [data[i] << 8 | data[i + 1] for i in range(0, 4096, 2)] == words.tolist()
+    assert max(data[::2]) == 1
+    text = (tmp_path / "rom.v").read_text()
+    assert "[10:0] addr" in text and f"11'd2047: data <= 9'h{words[2047]:03x};" in text
+
+
+def test_wrong_shape_fails_before_the_read(tmp_path):
+    cv2.imwrite(str(tmp_path / "die.png"), np.zeros((50, 50, 3), np.uint8))
+    with pytest.raises(ValueError, match="tms1400"):
+        read_rom(tmp_path / "die.png", tmp_path / "out", 64, 128, layout="tms1400")
 
 
 def test_files_agree(tmp_path):

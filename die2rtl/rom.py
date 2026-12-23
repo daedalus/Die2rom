@@ -30,16 +30,74 @@ _TMS_ROWS = [3, 4, 11, 12, 19, 20, 27, 28, 35, 36, 43, 44, 51, 52, 59, 60,
              1, 6, 9, 14, 17, 22, 25, 30, 33, 38, 41, 46, 49, 54, 57, 62]
 
 
+# TMS1700: which entry of _TMS_ROWS holds each value of the low five counter bits.
+_TMS1700_ENTRY = [(pc >> 3 & 1) * 32 + (pc >> 4 & 1) * 16 + (pc & 7) for pc in range(32)]
+# TMS0980 family: the row is the exclusive or of these, one per set counter bit.
+_TMS0980_ROW_BITS = (3, 4, 8, 16, 32, 64, 1)
+
+
+def _need(name, fits, size):
+    if not fits:
+        raise ValueError(f"the {name} layout needs {size}")
+
+
+def _gather(bits, row, col, width, spacing):
+    """Words whose bit b lies spacing * b columns right of (row, col)."""
+    return sum(bits[row, col + spacing * b].astype(np.uint16) << b for b in range(width))
+
+
+def _page_column(page):
+    # Pages 0-7 run left to right, then 15-8.
+    return np.where(page < 8, page, 23 - page)
+
+
 def tms1000_bytes(bits):
     """Reorder a TMS1000 (64 x 128) or TMS1100 (128 x 128) array into bytes."""
     rows, cols = bits.shape
-    if cols != 128 or rows % 64:
-        raise ValueError("the tms1000 layout needs 128 columns and a multiple of 64 rows")
+    _need("tms1000", cols == 128 and rows and rows % 64 == 0,
+          "128 columns and a multiple of 64 rows")
     address = np.arange(rows * 16)
     chapter, page, pc = address >> 10, (address >> 6) & 15, address & 63
     row = chapter * 64 + np.array(_TMS_ROWS)[pc]
-    col = np.where(page < 8, page, 23 - page)
-    return sum(bits[row, col + 16 * b].astype(np.uint8) << b for b in range(8)).astype(np.uint8)
+    return _gather(bits, row, _page_column(page), 8, 16).astype(np.uint8)
+
+
+def tms1400_bytes(bits):
+    """Reorder a TMS1400, TMS1470 or TMS1670 array (128 x 256) into bytes."""
+    _need("tms1400", bits.shape == (128, 256), "128 rows and 256 columns")
+    address = np.arange(4096)
+    chapter, page, pc = address >> 10, (address >> 6) & 15, address & 63
+    # Chapters 0 and 1 are stacked; 2 and 3 lie 16 columns to their right.
+    row = (chapter & 1) * 64 + np.array(_TMS_ROWS)[pc]
+    col = 16 * (chapter >> 1) + _page_column(page)
+    return _gather(bits, row, col, 8, 32).astype(np.uint8)
+
+
+def tms1700_bytes(bits):
+    """Reorder a TMS1700 array (32 x 128) into bytes."""
+    _need("tms1700", bits.shape == (32, 128), "32 rows and 128 columns")
+    address = np.arange(512)
+    page, pc = address >> 6, address & 63
+    # The upper half of each page is mirrored into the other eight columns.
+    row = np.array(_TMS_ROWS)[np.array(_TMS1700_ENTRY)[pc & 31]]
+    col = np.where(pc < 32, page, 15 - page)
+    return _gather(bits, row, col, 8, 16).astype(np.uint8)
+
+
+def tms0980_words(bits):
+    """Reorder a TMS0980, TMS1980 or TMS0270 array (128 x 144) into 9 bit words."""
+    _need("tms0980", bits.shape == (128, 144), "128 rows and 144 columns")
+    address = np.arange(2048)
+    page, pc = address >> 7, address & 127
+    row = np.zeros_like(pc)
+    for i, flip in enumerate(_TMS0980_ROW_BITS):
+        row ^= (pc >> i & 1) * flip
+    return _gather(bits, row, _page_column(page), 9, 16)
+
+
+# Known chip orders: how to reorder the bits, and the word width.
+CHIP_LAYOUTS = {"tms1000": (tms1000_bytes, 8), "tms1400": (tms1400_bytes, 8),
+                "tms1700": (tms1700_bytes, 8), "tms0980": (tms0980_words, 9)}
 
 
 def parse_known(text, word_bits=WORD_BITS):
@@ -445,10 +503,12 @@ def _overlay(image, z, doubt, xs, ys):
 
 def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="raw",
              column_gap=None, known=None):
-    # Check the known words before the slow read.
+    # Check the known words and the array size before the slow read.
     if layout == "solve" and not known:
         raise ValueError("--layout solve needs --known")
     constraints = parse_known(known) if layout == "solve" else None
+    if layout in CHIP_LAYOUTS:
+        CHIP_LAYOUTS[layout][0](np.zeros((rows, cols), bool))
     image = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
     if image is None:
         raise ValueError(f"cannot read image: {image_path}")
@@ -465,10 +525,13 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
     note = ["Die2RTL ROM contents, read from a photo. Not verified against the chip.",
             f"{rows} x {cols} cells, {len(unsure)} uncertain (see rom.json).",
             f"A visible mark reads as {0 if invert else 1}."]
-    if layout == "tms1000":
-        data = tms1000_bytes(bits)
-        note.append("Address = chapter, page, program counter (TMS1000 family order).")
-        words, width = [int(v) for v in data], 8
+    if layout in CHIP_LAYOUTS:
+        reorder, width = CHIP_LAYOUTS[layout]
+        data = reorder(bits)
+        note.append(f"Address = chapter, page, program counter ({layout} order).")
+        words = [int(v) for v in data]
+        # Words wider than a byte take two bytes, high byte first, as in MAME's files.
+        data = data if width == 8 else data.astype(">u2")
     elif layout == "solve":
         found = solve_layout(bits, constraints)
         data = found[0]["words"].astype(np.uint8)
@@ -525,9 +588,10 @@ def main():
                         "first after FIRST (16 8 on the TMS1000; default: found from the photo)")
     p.add_argument("--out", type=Path, default=Path("die2rtl_rom"))
     p.add_argument("--invert", action="store_true", help="read a mark as 0 instead of 1")
-    p.add_argument("--layout", choices=["raw", "tms1000", "solve"], default="raw",
-                   help="raw: one word per physical row; tms1000: bytes in address order; "
-                        "solve: find the byte order from --known")
+    p.add_argument("--layout", choices=["raw", *CHIP_LAYOUTS, "solve"], default="raw",
+                   help="raw: one word per physical row; tms1000 (also TMS1100), tms1400 (also "
+                        "TMS1470, TMS1670), tms1700, tms0980 (also TMS1980, TMS0270; 9 bit): "
+                        "address order; solve: find the byte order from --known")
     p.add_argument("--known", metavar="WORDS",
                    help="known bytes for --layout solve, comma separated: VALUE, ADDR:VALUE or "
                         "ADDR:VALUE:MASK (e.g. 0x31,0x10:0x80:0x80)")
