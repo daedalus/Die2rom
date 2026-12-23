@@ -1,0 +1,21 @@
+import argparse
+from pathlib import Path
+from .pipeline import analyze
+
+def main():
+    p = argparse.ArgumentParser(description="Die2RTL image-analysis prototype")
+    p.add_argument("image", type=Path)
+    p.add_argument("--out", type=Path, default=Path("die2rtl_run"))
+    p.add_argument("--tile", type=int, default=1024)
+    p.add_argument("--overlap", type=int, default=128)
+    p.add_argument("--min-area", type=int, default=None,
+                   help="smallest region to report, in source px (default: 0.25%% of the image)")
+    p.add_argument("--threshold", type=float, default=0.35,
+                   help="periodicity score, 0-1, needed to join a region")
+    p.add_argument("--no-tiles", action="store_true", help="do not write enhanced tile images")
+    args = p.parse_args()
+    analyze(args.image, args.out, args.tile, args.overlap, args.min_area,
+            args.threshold, not args.no_tiles)
+
+if __name__ == "__main__":
+    main()

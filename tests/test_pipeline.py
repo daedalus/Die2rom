@@ -1,0 +1,80 @@
+import json
+
+import cv2
+import numpy as np
+import pytest
+
+from die2rtl.pipeline import analyze, iter_tiles, periodicity_map
+
+ARRAY = (320, 256, 384, 320)   # x, y, w, h
+PITCH = (12, 16)
+
+
+@pytest.fixture(scope="module")
+def die():
+    """Random blocks with one lattice of cells at ARRAY."""
+    rng = np.random.default_rng(0)
+    noise = rng.integers(60, 190, (120, 160), np.uint8)
+    gray = cv2.resize(noise, (1280, 960), interpolation=cv2.INTER_NEAREST)
+    x, y, w, h = ARRAY
+    yy, xx = np.mgrid[:h, :w]
+    cells = (xx % PITCH[0] < PITCH[0] // 2) & (yy % PITCH[1] < PITCH[1] // 2)
+    gray[y:y + h, x:x + w] = np.where(cells, 190, 70)
+    return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+
+
+def run(image, tmp_path, **kwargs):
+    path = tmp_path / "die.png"
+    cv2.imwrite(str(path), image)
+    return analyze(path, tmp_path / "out", **kwargs)
+
+
+def test_tiles_cover_image():
+    seen = np.zeros((700, 1000), int)
+    for x, y, crop in iter_tiles(seen, 256, 32):
+        crop += 1
+    assert seen.min() >= 1
+
+
+@pytest.mark.parametrize("overlap", [-1, 256, 300])
+def test_bad_overlap_rejected(overlap):
+    with pytest.raises(ValueError):
+        next(iter_tiles(np.zeros((500, 500)), 256, overlap))
+
+
+def test_tile_size_does_not_change_measurements(die):
+    die = die[200:560, 200:680]
+    whole = periodicity_map(die, 4096)[0]
+    for tile in (100, 257, 512):
+        np.testing.assert_array_equal(periodicity_map(die, tile)[0], whole)
+
+
+def test_finds_array_and_pitch(die, tmp_path):
+    regions = run(die, tmp_path)["regions"]
+    # Random texture can look periodic by chance in a few windows; keep that small.
+    assert sum(r["area_px"] for r in regions[1:]) < 0.05 * regions[0]["area_px"]
+    x, y, w, h = regions[0]["bbox_xywh"]
+    ax, ay, aw, ah = ARRAY
+    ix = min(x + w, ax + aw) - max(x, ax)
+    iy = min(y + h, ay + ah) - max(y, ay)
+    assert ix * iy / (w * h + aw * ah - ix * iy) > 0.7
+    # Any whole multiple of the pitch is a valid repeat.
+    assert all(got % true == 0 and got for got, true in zip(regions[0]["median_pitch_px"], PITCH))
+
+
+def test_flat_and_parallel_lines_are_not_arrays(tmp_path):
+    flat = np.full((600, 600, 3), 128, np.uint8)
+    lines = flat.copy()
+    lines[:, np.arange(600) % 12 < 6] = 200
+    assert run(flat, tmp_path)["regions"] == []
+    assert run(lines, tmp_path)["regions"] == []
+
+
+def test_outputs_and_stale_tiles(die, tmp_path):
+    run(die, tmp_path, tile=300, overlap=20)
+    meta = run(die, tmp_path, tile=1024, overlap=128)
+    out = tmp_path / "out"
+    assert len(list((out / "tiles").iterdir())) == meta["tiles_written"]
+    assert json.loads((out / "regions.json").read_text()) == meta
+    assert (out / "overview.png").exists() and (out / "periodicity.png").exists()
+    assert "No electrical connectivity" in (out / "candidate.v").read_text()

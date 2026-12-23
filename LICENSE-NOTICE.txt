@@ -1,0 +1,3 @@
+Die2RTL prototype code: MIT-style permission to use, modify, and redistribute.
+The D8742 die photograph is a separate work by Zom-B, CC BY-SA 4.0.
+The photograph is not bundled in this starter archive.
