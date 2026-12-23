@@ -23,6 +23,8 @@ SMALL_REGION = 0.01        # share of the image; wire buses can pass below this
 FAINT_MARGIN = 0.10        # how far below the threshold an even, wide area may score
 FAINT_CELLS = 9            # grid cells; the narrowest faint area accepted
 FAINT_CELLS_COARSE = 12    # the same for the quarter-resolution pass
+CHANNELS = 6               # per window: score, x lag, y lag, std, x cell, y cell
+PITCHES = [1, 2, 4, 5]     # the channels in px
 MIN_FILL = 0.5             # arrays are rectangles; emptier boxes are doubtful
 AGREE_CELLS = 21           # grid cells; neighbourhood whose windows vote on the pitch
 AGREE_SCORE = 0.10         # windows below this do not vote
@@ -31,6 +33,8 @@ AGREE_SEED = 0.7           # share some part of the area must reach
 LATTICE = 0.35             # repeat strength an agreeing area must show as a whole
 EDGE_GAP = 0.03            # share of the longer side; nearer than this touches the edge
 EDGE_DEPTH = 0.17          # regions at the edge that reach no deeper are likely pads
+FUNDAMENTAL = 0.6          # share of the best repeat's strength a shorter repeat needs
+                           # to be reported as the cell pitch
 
 
 def _starts(length, tile, step):
@@ -117,10 +121,13 @@ def window_geometry(h, w):
 
 
 def _axis_peak(profile):
-    """Prominence and lag of the best repeat in a 1-D autocorrelation profile.
+    """Prominence and lag of the best repeat, and the cell lag, in a 1-D autocorrelation.
 
     Prominence is measured from the lowest point before the peak, so parallel
     wires, which stay correlated along their length, score near 0 on that axis.
+    Arrays built in groups (cells plus a strap every few columns) often repeat
+    most strongly at the group. The cell lag is the shortest repeat nearly as
+    strong as the best; it is only reported, never scored.
     """
     floor = np.minimum.accumulate(profile)
     rise = profile - floor
@@ -129,7 +136,8 @@ def _axis_peak(profile):
     rise[-1] = 0
     rise[1:-1][(profile[1:-1] < profile[:-2]) | (profile[1:-1] < profile[2:])] = 0
     lag = int(np.argmax(rise))
-    return float(np.clip(rise[lag], 0, 1)), lag
+    cell = int(np.argmax(rise >= FUNDAMENTAL * rise[lag])) if rise[lag] > 0 else lag
+    return float(np.clip(rise[lag], 0, 1)), lag, cell
 
 
 def _autocorrelate(patch):
@@ -143,11 +151,15 @@ def _autocorrelate(patch):
 
 
 def window_metrics(win, taper, taper_acf):
-    """Return (lattice score, x pitch, y pitch, intensity std) for one window."""
+    """Return (lattice score, x lag, y lag, intensity std, x cell pitch, y cell pitch).
+
+    The lags are the strongest repeats; windows vote with them. The cell
+    pitches are the shortest strong repeats and are only reported.
+    """
     win = win.astype(np.float32)
     std = float(win.std())
     if std < LOW_CONTRAST_STD:
-        return 0.0, 0, 0, std
+        return 0.0, 0, 0, std, 0, 0
     n = win.shape[0]
     # Remove shading larger than the lags of interest, then autocorrelate.
     flat = (win - cv2.GaussianBlur(win, (0, 0), n / 8)) * taper
@@ -157,16 +169,16 @@ def window_metrics(win, taper, taper_acf):
     band = np.arange(-2, 3)
     along_x = (acf[band, :m] / taper_acf[band, :m]).max(axis=0)
     along_y = (acf[:m, band] / taper_acf[:m, band]).max(axis=1)
-    px, lag_x = _axis_peak(along_x)
-    py, lag_y = _axis_peak(along_y)
-    return float(np.sqrt(px * py)), lag_x, lag_y, std
+    px, lag_x, cell_x = _axis_peak(along_x)
+    py, lag_y, cell_y = _axis_peak(along_y)
+    return float(np.sqrt(px * py)), lag_x, lag_y, std, cell_x, cell_y
 
 
 def _measure(image, tile, size, stride):
     """Measure every window on the grid, one tile per task."""
     h, w = image.shape[:2]
     rows, cols = (h - size) // stride + 1, (w - size) // stride + 1
-    maps = np.zeros((rows, cols, 4), np.float32)
+    maps = np.zeros((rows, cols, CHANNELS), np.float32)
 
     hann = np.hanning(size + 2)[1:-1].astype(np.float32)
     taper = np.outer(hann, hann)
@@ -194,10 +206,10 @@ def _measure_reduced(image, tile, size, stride, factor, grid):
     """Measure a downscaled copy, sampled onto the full-resolution window grid."""
     h, w = image.shape[0] // factor, image.shape[1] // factor
     if min(h, w) < size:
-        return np.zeros((*grid, 4), np.float32)
+        return np.zeros((*grid, CHANNELS), np.float32)
     reduced = cv2.resize(image[:h * factor, :w * factor], (w, h), interpolation=cv2.INTER_AREA)
     maps = _measure(reduced, tile, size, stride)
-    maps[..., 1:3] *= factor        # pitches back to source px
+    maps[..., PITCHES] *= factor    # pitches back to source px
     # Match cells by the source position of their window centres.
     pick = []
     for n, m in zip(grid, maps.shape[:2]):
@@ -207,7 +219,7 @@ def _measure_reduced(image, tile, size, stride, factor, grid):
 
 
 def periodicity_map(image, tile):
-    """Return (maps, coarse, window, stride); both maps have shape (rows, cols, 4).
+    """Return (maps, coarse, window, stride); both maps have shape (rows, cols, CHANNELS).
 
     maps keeps the better of a full- and a half-resolution pass. coarse is a
     quarter-resolution pass for very large cells. It is kept apart because its
@@ -288,7 +300,7 @@ def propose_regions(maps, size, stride, shape, threshold, min_area,
             "confidence": confidence,
             "bbox_fill": round(cells / (cw * ch), 3),
             "periodicity_score": round(mean_score, 4),
-            "median_pitch_px": [int(np.median(member[:, 1])), int(np.median(member[:, 2]))],
+            "median_pitch_px": [int(np.median(member[:, 4])), int(np.median(member[:, 5]))],
             "intensity_std": round(float(member[:, 3].mean()), 2),
             "structure": "periodic_texture",
             "semantic_label": "unclassified_candidate",

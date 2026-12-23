@@ -91,7 +91,9 @@ Tests: `pip install pytest && python -m pytest`
 - Very large cells are located only roughly: a quarter-resolution window spans about 1/6 of the
   image side, so a box can overshoot the array or take in a narrow neighbour.
 - Top-layer metal can hide the cells beneath it, so a box may follow the metal pattern instead.
-- The reported pitch may be a whole multiple of the true cell pitch.
+- The reported pitch is the shortest repeat at least 60% as strong as the strongest one, so
+  arrays built in groups (a strap every few cells) report the cell, not the group. A cell whose
+  own repeat is weaker than that is still reported at a multiple.
 
 ## Photos tried
 
