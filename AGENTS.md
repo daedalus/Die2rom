@@ -8,6 +8,8 @@ and **not** a claim of recovered RTL.
 Regions are heuristic image-structure hypotheses, not circuit blocks. Never label a
 region as a specific function (ROM, RAM, CPU, ALU) or claim connectivity that the image
 does not show. `candidate.v` must stay a stub until netlist evidence exists.
+The one exception is `die2rtl/rom.py`: it reads mask ROM bits the user has boxed and
+writes them as a Verilog ROM.
 
 ## References (read on demand)
 
@@ -94,8 +96,10 @@ does not show. `candidate.v` must stay a stub until netlist evidence exists.
 |------|---------|
 | `die2rtl/cli.py` | argparse entry point (`python -m die2rtl.cli IMAGE ...`) |
 | `die2rtl/pipeline.py` | Tiled die-photo analysis: tiling, tilt/leveling, periodicity map, region proposal, coarse/large-cell passes, confidence grading, output writing, Verilog scaffold |
+| `die2rtl/rom.py` | mask ROM reader (`python -m die2rtl.rom`): grid fit, bit classification, TMS1000 map, layout solver ported from zorrom, Verilog ROM |
 | `die2rtl/__init__.py` | package version |
 | `tests/test_pipeline.py` | unit and integration tests over synthetic die images |
+| `tests/test_rom.py` | ROM reader and solver tests over synthetic arrays |
 | `requirements.txt` | runtime deps: numpy, opencv-python, Pillow |
 
 ## CLI
@@ -129,7 +133,7 @@ In `die2rtl/pipeline.py`:
 ## Testing
 
 - **Test framework:** pytest
-- **Command:** `.venv/bin/python -m pytest -q` (23 tests)
+- **Command:** `.venv/bin/python -m pytest -q` (the Verilog test needs Icarus Verilog)
 - **Runtime deps installed in `.venv`:** numpy, opencv-python, Pillow, pytest
 - Synthetic fixtures build images in-memory (`die`, `_cells`, `_maps`) and write to
   `tmp_path` only.

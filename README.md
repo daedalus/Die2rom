@@ -76,6 +76,14 @@ into marked and blank without any examples, and lists the cells it is unsure of.
 order for the TMS1000 and TMS1100, using Sean Riddle's published bit map. `--invert` reads a mark as
 0. `--column-gap EVERY FIRST` says where ground lines sit, if you know (`16 8` on the TMS1000).
 
+`--layout solve --known 0x31,0x10:0x80:0x80` finds the byte order from a few bytes you expect,
+such as a first instruction. It tries every rotation and flip, inverted or not, with the five
+column layouts of John McMaster's [zorrom](https://github.com/JohnDMcMaster/zorrom) (BSD-2), and
+writes the best to `rom.bin` and `rom.v`. `rom.json` lists the top candidates in zorrom's names.
+Each byte is `VALUE` (the next address), `ADDR:VALUE` or `ADDR:VALUE:MASK`. It warns unless exactly
+one layout matches every known bit; add bytes until it does. Scrambled orders such as the TMS1000's
+are not found this way. `rom_bits.txt` is also valid zorrom input.
+
 How well it did, against electronic dumps made by Kevin Horton (Kevtris):
 
 | Chip | Photo | Wrong bits |
@@ -100,7 +108,8 @@ other reads gave 73% to 100%, except Super Simon (57%) and XL 25 (60%), which ar
 tables lower the figure, and it cannot show whole pages in the wrong order.
 
 The TMS1700 has half the ROM and a different bit order that is not known here, so only its raw bits
-can be read.
+can be read. `--layout solve` finds it only if that order is one of the simple column layouts;
+this has not been tried.
 
 Limits: only the TMS1000 family has been tried. The uncertain list misses errors when a photo is
 badly damaged or the grid is wrong. A photo cannot show the contents of an EPROM or flash memory,

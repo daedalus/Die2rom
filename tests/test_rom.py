@@ -6,7 +6,8 @@ import cv2
 import numpy as np
 import pytest
 
-from die2rtl.rom import ODD, UNSURE, read_bits, read_rom, tms1000_bytes, verilog
+from die2rtl.rom import (ODD, UNSURE, parse_known, read_bits, read_rom, solve_layout,
+                         tms1000_bytes, verilog)
 
 
 def _bits(rows, cols, seed=0, share=0.4):
@@ -127,3 +128,104 @@ def test_verilog_returns_the_words(tmp_path):
     subprocess.run(["iverilog", "-o", "sim", "rom.v", "tb.v"], cwd=tmp_path, check=True)
     out = subprocess.run(["vvp", "sim"], cwd=tmp_path, check=True, capture_output=True, text=True)
     assert [int(v, 16) for v in out.stdout.split()] == words
+
+
+def _lay(data, h, w, layout):
+    """Write bytes onto an h x w grid the way zorrom's layout names describe, bit 0 leftmost."""
+    grid = np.zeros((h, w), bool)
+    cols = w // 8
+    for offset, value in enumerate(data):
+        for bit in range(8):
+            across = offset % cols
+            if layout == "cols-right":
+                col, row = bit * cols + across, offset // cols
+            elif layout == "cols-left":
+                col, row = bit * cols + cols - 1 - across, offset // cols
+            elif layout == "squeeze-lr":
+                side = across if bit % 2 == 0 else 2 * cols - 1 - across
+                col, row = (bit - bit % 2) * cols + side, offset // cols
+            elif layout == "cols-downl":
+                col, row = bit * cols + offset // h, offset % h
+            else:
+                col, row = bit * cols + cols - 1 - offset // h, offset % h
+            grid[row, col] = value >> bit & 1
+    return grid
+
+
+def _on_die(grid):
+    """Undo rotate 90 clockwise then flip rows, so the solver must find r-90_flipx-1."""
+    return np.rot90(np.flipud(grid), 1)
+
+
+def _known(data, count=4):
+    return ",".join(f"{v:#04x}" for v in data[:count])
+
+
+@pytest.mark.parametrize("layout", ["cols-right", "cols-left", "squeeze-lr", "cols-downl",
+                                    "cols-downr"])
+def test_solver_finds_the_layout(layout):
+    data = np.random.default_rng(10).integers(0, 256, 32 * 64 // 8)
+    found = solve_layout(_on_die(_lay(data, 32, 64, layout)), parse_known(_known(data)))
+    exact = [c["layout"] for c in found if c["exact"]]
+    assert exact == [f"r-90_flipx-1_invert-0_{layout}"]
+    assert (found[0]["words"] == data).all() and found[0]["score"] == 1.0
+
+
+def test_solver_finds_inverted_bits():
+    data = np.random.default_rng(11).integers(0, 256, 32 * 64 // 8)
+    found = solve_layout(~_lay(data, 32, 64, "cols-left"), parse_known(_known(data)))
+    assert found[0]["layout"] == "r-0_flipx-0_invert-1_cols-left" and found[0]["exact"]
+
+
+def test_solver_rejects_words_from_another_array():
+    data, other = (np.random.default_rng(s).integers(0, 256, 256) for s in (12, 13))
+    found = solve_layout(_lay(data, 32, 64, "cols-right"), parse_known(_known(other, 8)))
+    assert not any(c["exact"] for c in found) and found[0]["score"] < 1
+
+
+def test_solver_reports_every_layout_that_fits():
+    # A blank array matches a zero byte under every layout that is not inverted.
+    found = solve_layout(np.zeros((16, 16), bool), parse_known("0"))
+    assert sum(c["exact"] for c in found) >= 2
+
+
+def test_cols_down_when_height_is_not_a_word_multiple():
+    # zorrom skips these layouts unless the height is a multiple of 8; only the width matters.
+    data = np.random.default_rng(14).integers(0, 256, 12 * 64 // 8)
+    found = solve_layout(_lay(data, 12, 64, "cols-downr"), parse_known(_known(data)))
+    assert found[0]["layout"] == "r-0_flipx-0_invert-0_cols-downr" and found[0]["exact"]
+
+
+def test_solver_rejects_bad_input():
+    with pytest.raises(ValueError, match="multiple of 8"):
+        solve_layout(np.zeros((7, 13), bool), parse_known("0"))
+    with pytest.raises(ValueError, match="past the end"):
+        solve_layout(np.zeros((16, 16), bool), parse_known("0x20:1"))
+    with pytest.raises(ValueError):
+        solve_layout(np.zeros((16, 16), bool), {})
+
+
+def test_parse_known():
+    assert parse_known("0x31,0xfe,0x10:0x80:0x80, 2") == {
+        0: (0x31, 0xff), 1: (0xfe, 0xff), 16: (0x80, 0x80), 17: (2, 0xff)}
+    for bad in ("", "0x100", "1:2:3:4", "0:1:0", "0:1,0:2", "x", "-1:2", "0:1:0x100"):
+        with pytest.raises(ValueError):
+            parse_known(bad)
+
+
+def test_read_rom_solves_the_layout(tmp_path):
+    data = np.random.default_rng(15).integers(0, 256, 64 * 32 // 8)
+    bits = _on_die(_lay(data, 64, 32, "squeeze-lr"))
+    cv2.imwrite(str(tmp_path / "die.png"), _photo(bits))
+    got, _, report = read_rom(tmp_path / "die.png", tmp_path / "out", 32, 64, layout="solve",
+                              known=_known(data))
+    # The reader takes marks to be the minority, so half-full data may read inverted.
+    flipped = not (got == bits).all()
+    assert (got == bits ^ flipped).all()
+    assert report["solved_layout"] == f"r-90_flipx-1_invert-{int(flipped)}_squeeze-lr"
+    assert report["exact_matches"] == 1
+    assert (tmp_path / "out/rom.bin").read_bytes() == data.astype(np.uint8).tobytes()
+    saved = json.loads((tmp_path / "out/rom.json").read_text())
+    assert saved["candidates"][0]["layout"] == report["solved_layout"]
+    with pytest.raises(ValueError, match="--known"):
+        read_rom(tmp_path / "die.png", tmp_path / "out", 32, 64, layout="solve")
