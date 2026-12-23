@@ -17,6 +17,10 @@ ODD = 4.0              # a cell this many times less typical than the median is 
 DRIFT = 0.35           # cells may drift this far, in cells, from an even grid
 MAX_CELL = 24          # px; photos with larger cells are reduced first
 BLANK = 0.05            # a column with a smaller share of marks counts as nearly blank
+WORD_BITS = 8          # bits per word the layout solver assembles
+SOLVE_LIST = 10        # best solver candidates kept in rom.json
+# Bit orders tried by the solver, with the names John McMaster's zorrom gives them.
+LAYOUTS = ("cols-right", "cols-left", "squeeze-lr", "cols-downl", "cols-downr")
 
 # TMS1000 family: which physical row holds each program-counter value, and
 # columns by bit then page (0-7, then 15-8). Published by Sean Riddle.
@@ -36,6 +40,109 @@ def tms1000_bytes(bits):
     row = chapter * 64 + np.array(_TMS_ROWS)[pc]
     col = np.where(page < 8, page, 23 - page)
     return sum(bits[row, col + 16 * b].astype(np.uint8) << b for b in range(8)).astype(np.uint8)
+
+
+def parse_known(text, word_bits=WORD_BITS):
+    """Parse known words as zorrom's --bytes does: VALUE, ADDR:VALUE or ADDR:VALUE:MASK.
+
+    Returns {address: (value, mask)}. A bare VALUE takes the address after the one
+    before it (zorrom counts constraints instead, which differs after an ADDR:VALUE).
+    """
+    full = (1 << word_bits) - 1
+    known, address = {}, 0
+    for item in text.split(","):
+        parts = item.strip().split(":")
+        if len(parts) > 3:
+            raise ValueError(f"--known: too many fields in {item!r}")
+        try:
+            numbers = [int(p, 0) for p in parts]
+        except ValueError:
+            raise ValueError(f"--known: not a number in {item!r}") from None
+
+        # A bare value continues from the previous address.
+        if len(numbers) > 1:
+            address = numbers.pop(0)
+        value, mask = numbers[0], numbers[1] if len(numbers) > 1 else full
+        if address < 0 or not 0 <= value <= full or not 0 < mask <= full:
+            raise ValueError(f"--known: {item!r} is out of range for {word_bits}-bit words")
+        if address in known:
+            raise ValueError(f"--known: address {address} given twice")
+        known[address] = (value, mask)
+        address += 1
+    return known
+
+
+def _layout_index(h, w, layout, word_bits):
+    """(row, col) on an h x w grid of every (word, bit), bit 0 in the leftmost block.
+
+    Each bit has its own block of w / word_bits columns. The layouts differ in
+    how words move through a block. Returns None if the layout does not fit.
+    """
+    if layout == "squeeze-lr" and word_bits % 2:
+        return None
+    cols = w // word_bits
+    offset = np.arange(h * cols)[:, None]
+    bit = np.arange(word_bits)[None, :]
+    across, down = offset % cols, offset // cols
+
+    # Rows first: left to right, right to left, or even bits one way and odd the other.
+    if layout == "cols-right":
+        return np.broadcast_arrays(down, bit * cols + across)
+    if layout == "cols-left":
+        return np.broadcast_arrays(down, bit * cols + cols - 1 - across)
+    if layout == "squeeze-lr":
+        side = np.where(bit % 2 == 0, across, 2 * cols - 1 - across)
+        return np.broadcast_arrays(down, (bit - bit % 2) * cols + side)
+
+    # Columns first, down each one, starting at the left or the right of the block.
+    column = offset // h
+    if layout == "cols-downr":
+        column = cols - 1 - column
+    return np.broadcast_arrays(offset % h, bit * cols + column)
+
+
+def solve_layout(bits, known, word_bits=WORD_BITS):
+    """Find how the bits form words, given some known words (a port of zorrom's solver).
+
+    Tries the 8 rotations and flips, inverted or not, with every layout. Names
+    match zorrom's: r-<clockwise degrees>_flipx-<rows reversed>_invert-<0|1>_<layout>.
+    Returns candidates, best first, each {layout, score, exact, words}; score is
+    the share of known bits that agree.
+    """
+    if not known:
+        raise ValueError("--known needs at least one word")
+    if bits.shape[0] % word_bits and bits.shape[1] % word_bits:
+        raise ValueError(f"neither side of the array is a multiple of {word_bits} bits")
+    if max(known) >= bits.size // word_bits:
+        raise ValueError(f"--known: address {max(known)} is past the end of the "
+                         f"{bits.size // word_bits}-word array")
+    address = np.array(list(known))
+    expect, mask = (np.array(v) for v in zip(*known.values()))
+    checked = sum(int(m).bit_count() for m in mask)
+    weights = 1 << np.arange(word_bits)
+
+    found = []
+    for invert in (0, 1):
+        for rotate in (0, 90, 180, 270):
+            # Words run along rows after the turn, so its width must split into bits.
+            turned = np.rot90(bits, -rotate // 90)
+            if turned.shape[1] % word_bits:
+                continue
+            for flipx in (0, 1):
+                grid = (np.flipud(turned) if flipx else turned) ^ bool(invert)
+                for layout in LAYOUTS:
+                    index = _layout_index(*grid.shape, layout, word_bits)
+                    if index is None:
+                        continue
+                    words = grid[index].astype(np.int64) @ weights
+                    agree = ~(words[address] ^ expect) & mask
+                    score = sum(int(a).bit_count() for a in agree) / checked
+                    found.append({"layout": f"r-{rotate}_flipx-{flipx}_invert-{invert}_{layout}",
+                                  "score": score, "exact": score == 1.0, "words": words})
+
+    # Stable sort: ties keep the order above, so the result is repeatable.
+    found.sort(key=lambda c: -c["score"])
+    return found
 
 
 def _place(profile, n, gap=None):
@@ -337,7 +444,11 @@ def _overlay(image, z, doubt, xs, ys):
 
 
 def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="raw",
-             column_gap=None):
+             column_gap=None, known=None):
+    # Check the known words before the slow read.
+    if layout == "solve" and not known:
+        raise ValueError("--layout solve needs --known")
+    constraints = parse_known(known) if layout == "solve" else None
     image = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
     if image is None:
         raise ValueError(f"cannot read image: {image_path}")
@@ -358,6 +469,12 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
         data = tms1000_bytes(bits)
         note.append("Address = chapter, page, program counter (TMS1000 family order).")
         words, width = [int(v) for v in data], 8
+    elif layout == "solve":
+        found = solve_layout(bits, constraints)
+        data = found[0]["words"].astype(np.uint8)
+        note.append(f"Address order matched to known words: {found[0]['layout']} "
+                    "(zorrom's names); check the other candidates in rom.json.")
+        words, width = [int(v) for v in data], WORD_BITS
     else:
         data = np.packbits(bits, axis=1)
         note.append("Address = physical row, top first; leftmost column is the top bit.")
@@ -385,6 +502,13 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
         "column_x": [round(float(v) + x, 1) for v in xs],
         "row_y": [round(float(v) + y, 1) for v in ys],
     }
+    if layout == "solve":
+        report.update({
+            "solved_layout": found[0]["layout"],
+            "exact_matches": sum(c["exact"] for c in found),
+            "candidates": [{"layout": c["layout"], "score": round(c["score"], 4)}
+                           for c in found[:SOLVE_LIST]],
+        })
     (out_dir / "rom.json").write_text(json.dumps(report, indent=2))
     return bits, z, report
 
@@ -401,12 +525,16 @@ def main():
                         "first after FIRST (16 8 on the TMS1000; default: found from the photo)")
     p.add_argument("--out", type=Path, default=Path("die2rtl_rom"))
     p.add_argument("--invert", action="store_true", help="read a mark as 0 instead of 1")
-    p.add_argument("--layout", choices=["raw", "tms1000"], default="raw",
-                   help="raw: one word per physical row; tms1000: bytes in address order")
+    p.add_argument("--layout", choices=["raw", "tms1000", "solve"], default="raw",
+                   help="raw: one word per physical row; tms1000: bytes in address order; "
+                        "solve: find the byte order from --known")
+    p.add_argument("--known", metavar="WORDS",
+                   help="known bytes for --layout solve, comma separated: VALUE, ADDR:VALUE or "
+                        "ADDR:VALUE:MASK (e.g. 0x31,0x10:0x80:0x80)")
     args = p.parse_args()
     try:
         _, _, report = read_rom(args.image, args.out, args.rows, args.cols, args.box,
-                                args.invert, args.layout, args.column_gap)
+                                args.invert, args.layout, args.column_gap, args.known)
     except ValueError as error:
         p.error(str(error))
     total = args.rows * args.cols
@@ -421,6 +549,11 @@ def main():
     elif report["blank_edge"] and not args.column_gap:
         print("warning: the first or last column is nearly blank, so the grid may start one column "
               "off; trim margins with --box")
+    if args.layout == "solve":
+        print(f"layout: {report['solved_layout']}, {report['exact_matches']} exact matches")
+        if report["exact_matches"] != 1:
+            print("warning: the known bytes do not pick out one layout; rom.bin holds the best "
+                  "guess, and more --known bytes would settle it")
     if report["uncertain_count"] > 0.05 * total:
         print("warning: many uncertain bits; the grid or the photo is probably not good enough")
 
