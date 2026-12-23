@@ -15,6 +15,9 @@ A second pass at half resolution covers larger cells. A third at quarter resolut
 large ones, and only adds a region where the finer passes explain less than half of it.
 Last, areas scoring up to 0.10 below `--threshold` are accepted if they are wide and unbroken
 (about a tenth of the longer image side). They are graded `faint`.
+Cells too large to score in any window are found another way: many windows must agree on the same
+repeat distance, and the whole area must then line up with itself. These are also graded `faint`.
+Regions that fill less than half of their box are graded `low`, because arrays are rectangles.
 Shallow regions along the photo's border are graded `edge`, whatever they scored: they are usually
 bond pads, pad drivers or patterned power rails.
 
@@ -58,13 +61,16 @@ Tests: `pip install pytest && python -m pytest`
 
 ## Known limits
 
-- Only repeated cells are found. Random logic, pads and buses are not reported.
+- Only repeated cells are found. Random logic is not reported.
 - Cells finer than about 4 px are missed. The large ROM-like blocks on the 80186 and 80286
   photos below are examples; a higher-resolution photo is needed.
 - Neighbouring arrays can merge into one box, and one array can be split into several.
+- The large-cell search was built around the ADSP-1009 multiplier. Besides that it changed only the
+  uCOM-4, and it added nothing on 14 later photos, right or wrong. Its boxes can stop short of the
+  array's outer rows.
 - Regions under 1% of the image are marked low confidence. In the first 18 photos below,
   8 of 32 such regions were bent or diagonal wire buses, which look periodic along both axes;
-  most of the rest were real repeats. `--min-area 1%` drops them all. The 1% line was chosen on
+  most of the rest were real repeats. `--min-area 1%` drops them. The 1% line was chosen on
   those 18 photos.
 - Faint boxes are less certain than normal ones. On the 51 photos the rule was tuned on, 3 of 12
   looked wrong. It did well on 14 closely related TI chips (6 of 6), but on 20 dies from other
@@ -72,11 +78,15 @@ Tests: `pip install pytest && python -m pytest`
   doubtful ones.
 - The edge grade goes by position alone, so a real array at the border can get it, as on the TP0456.
   It expects the photo to be cropped close to the die, and misses pads if there is a wide margin.
-- Dense standard-cell logic can look periodic: on the Holtek HT48C06, one normal box covers it.
-- Arrays can be missed, such as the ADSP-1009 multiplier and the large block on the MicroVAX FPU,
-  or only partly boxed, as on the CD2802.
-- `--normalize-colors` rarely matters. Detection uses brightness patterns, so on the 99 photos below
-  it changed the larger boxes on only 4, for better or worse. It is off by default.
+- Logic routed on a strict grid can look exactly like a ROM. On the Holtek HT48C06 such an area is
+  graded `low` only because of its ragged outline; it fills 0.496 of its box and the limit is 0.5.
+  The same rule wrongly lowers one half of the 74189's RAM. None of 18 other chips with dense
+  logic got a normal box over it.
+- On chips with several metal layers, boxes tend to follow the power grid on top, as on the
+  ESP8266, GD32F130, MCS52 and CYBL10563.
+- Arrays can be missed, such as the large block on the MicroVAX FPU, or only partly boxed, as on the CD2802.
+- `--normalize-colors` rarely matters. Detection uses brightness patterns, so on 99 of the photos
+  below it changed the larger boxes on only 4, for better or worse. It is off by default.
 - Scans of printed pictures do not work: the printing dots are periodic themselves.
 - Very large cells are located only roughly: a quarter-resolution window spans about 1/6 of the
   image side, so a box can overshoot the array or take in a narrow neighbour.
@@ -87,7 +97,7 @@ Tests: `pip install pytest && python -m pytest`
 
 Regions found with default settings, by confidence. The analog chips (three 555s, LM308, LM185,
 TL084, TDA7000) are controls: they have no arrays, so no regions is the right answer. The TDA7000
-fails that with three low-confidence boxes. There is no ground truth here; the boxes were only
+fails that with two low and one edge box. There is no ground truth here; the boxes were only
 checked by eye. The photos are not included, and each has its own license.
 
 | Photo | Size (px) | Normal | Low | Faint | Edge | Source |
@@ -130,12 +140,12 @@ checked by eye. The photos are not included, and each has its own license.
 | TI TP0456 | 2500 × 3075 | 3 | 1 | 1 | 2 | [Sean Riddle](https://seanriddle.com/decap.html) |
 | TI TMS1025 | 2000 × 2015 | 0 | 0 | 2 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
 | GI KR3600 | 2500 × 2135 | 4 | 1 | 0 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
-| NEC uCOM-4 | 2000 × 1823 | 1 | 0 | 0 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
+| NEC uCOM-4 | 2000 × 1823 | 0 | 0 | 1 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
 | National COP400 | 2000 × 1836 | 1 | 0 | 0 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
 | SCUS0488 | 3000 × 1721 | 2 | 0 | 0 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
 | Williams SC1 | 6928 × 6053 | 0 | 0 | 0 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
 | Harris HC55516 | 7000 × 6080 | 0 | 0 | 0 | 0 | [Sean Riddle](https://seanriddle.com/decap.html) |
-| 74189 RAM | 1800 × 1761 | 2 | 2 | 1 | 1 | [Ken Shirriff](https://www.righto.com/) |
+| 74189 RAM | 1800 × 1761 | 1 | 3 | 1 | 1 | [Ken Shirriff](https://www.righto.com/) |
 | IBM token ring chip | 5819 × 5168 | 1 | 2 | 0 | 0 | [Ken Shirriff](https://www.righto.com/) |
 | DEC MicroVAX FPU | 2701 × 2160 | 3 | 2 | 0 | 2 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
 | Analog Devices ADSP-2100A | 2678 × 2160 | 7 | 7 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
@@ -173,11 +183,11 @@ checked by eye. The photos are not included, and each has its own license.
 | Harris 80C286 | 2188 × 2160 | 3 | 4 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
 | Hitachi 68HC000 | 2407 × 2160 | 4 | 4 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
 | Hitachi HD10181 | 5000 × 4743 | 0 | 0 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
-| Holtek HT48C06 | 2289 × 2160 | 2 | 0 | 0 | 1 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Holtek HT48C06 | 2289 × 2160 | 1 | 1 | 0 | 1 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
 | Hudson HuC6270 | 2167 × 2160 | 2 | 2 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
 | IDT R3081 | 2916 × 2160 | 1 | 5 | 0 | 2 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
 | IIT 2C87 | 2377 × 2160 | 2 | 2 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
-| Analog Devices ADSP-1009 | 2437 × 2160 | 0 | 0 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Analog Devices ADSP-1009 | 2437 × 2160 | 0 | 0 | 1 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
 | AT&T DSP1604 | 2294 × 2160 | 3 | 14 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
 | Brooktree Bt459 | 2381 × 2160 | 4 | 1 | 0 | 1 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
 | Bull DPS 6000 VMMU | 2389 × 2160 | 4 | 4 | 1 | 3 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
@@ -191,6 +201,38 @@ checked by eye. The photos are not included, and each has its own license.
 | HP IOC | 2188 × 2160 | 1 | 1 | 1 | 1 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
 | Hitachi 68450 | 2552 × 2160 | 2 | 3 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
 | IIT 3C87 | 2376 × 2160 | 6 | 1 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Atmel ATmega8 | 2260 × 2160 | 1 | 0 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Atmel ATmega48 | 1954 × 2160 | 1 | 2 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Chipcon CC1110 | 3173 × 4096 | 0 | 0 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Creative CT1741 | 2743 × 2160 | 2 | 0 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Cypress CY8C4245 | 1423 × 2160 | 0 | 0 | 0 | 1 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Cypress CYBL10563 | 2403 × 2160 | 1 | 0 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| ELAN EM78P153 | 1278 × 2160 | 0 | 4 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Espressif ESP8266 | 2051 × 2160 | 1 | 5 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Etoms MCX835 | 1200 × 1189 | 2 | 0 | 0 | 2 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Freescale MCS52 | 2202 × 2160 | 1 | 0 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Generalplus GPC11128A | 5000 × 3875 | 3 | 0 | 0 | 3 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Generalplus GPCE4P096 | 5000 × 2820 | 0 | 6 | 0 | 2 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Generalplus GPL168001A | 1865 × 2160 | 0 | 2 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Genesys GL852 | 1000 × 930 | 0 | 2 | 0 | 2 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| GHH393 | 3072 × 2584 | 1 | 0 | 0 | 1 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| GigaDevice GD32F130 | 4626 × 4245 | 2 | 3 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Holtek HT49R50A | 1853 × 2160 | 1 | 2 | 0 | 2 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| PortalPlayer PP5020E | 2196 × 2160 | 0 | 0 | 0 | 7 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Analog Devices ADSP-2111 | 2270 × 2160 | 4 | 6 | 0 | 1 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Analog Devices ADSP-3210 | 2318 × 2160 | 2 | 1 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Analog Devices ADSP-3220 | 2216 × 2160 | 2 | 2 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| AT&T WE DSP32 | 4300 × 2160 | 2 | 6 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| BIT B2120 | 2195 × 2160 | 4 | 2 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| BIT B8045 | 2172 × 2160 | 4 | 1 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Butterfly DSP 9124 | 2410 × 2160 | 3 | 6 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Cyrix FasMath Cx83S87 | 2754 × 2160 | 3 | 0 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| DEC F-11 data | 2580 × 2160 | 3 | 3 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| DEC J-11 data | 2581 × 2160 | 3 | 2 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| DEC J-11 FPA | 2536 × 2160 | 4 | 1 | 0 | 2 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Fujitsu MB86901A | 2222 × 2160 | 1 | 1 | 2 | 2 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| Hitachi HD62001 | 2220 × 2160 | 4 | 3 | 2 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
+| HP 1TL1 | 2237 × 2160 | 1 | 0 | 0 | 0 | [CPU Graveyard](https://happytrees.org/dieshots/Main_Page) |
 
 A stand-in image at the D8742's full size (13,730 × 17,792) ran in 268 s with 1.5 GB of RAM on
 4 cores, measured before leveling and the later passes were added. The D8742 photo itself has not been run yet.
