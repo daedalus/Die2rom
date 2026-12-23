@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 import pytest
 
-from die2rtl.pipeline import analyze, iter_tiles, periodicity_map
+from die2rtl.pipeline import analyze, estimate_tilt, iter_tiles, level, periodicity_map
 
 ARRAY = (320, 256, 384, 320)   # x, y, w, h
 PITCH = (12, 16)
@@ -78,3 +78,25 @@ def test_outputs_and_stale_tiles(die, tmp_path):
     assert json.loads((out / "regions.json").read_text()) == meta
     assert (out / "overview.png").exists() and (out / "periodicity.png").exists()
     assert "No electrical connectivity" in (out / "candidate.v").read_text()
+
+
+@pytest.mark.parametrize("angle", [-3.0, 1.2])
+def test_tilted_die_is_leveled_and_mapped_back(die, tmp_path, angle):
+    tilted, matrix = level(die, angle)
+    assert estimate_tilt(tilted) == pytest.approx(-angle, abs=0.2)
+    meta = run(tilted, tmp_path, save_tiles=False)
+    x, y, w, h = ARRAY
+    true = cv2.transform(np.array([[[x, y], [x + w, y], [x + w, y + h], [x, y + h]]], float),
+                         matrix)[0]
+    # Same tolerance as the window size used to find it.
+    assert np.abs(np.array(meta["regions"][0]["corners_xy"]) - true).max() <= meta["window_px"]
+
+
+def test_level_die_is_not_rotated(die, tmp_path):
+    assert run(die, tmp_path, save_tiles=False)["leveling_rotation_deg"] == 0
+
+
+def test_min_area_share_and_confidence(die, tmp_path):
+    meta = run(die, tmp_path, min_area="1%", save_tiles=False)
+    assert meta["min_area_px"] == 1280 * 960 // 100
+    assert [r["confidence"] for r in meta["regions"]] == ["normal"]
