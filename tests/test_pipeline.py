@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 import pytest
 
-from die2rtl.pipeline import (analyze, estimate_tilt, find_regions, iter_tiles, lattice, level,
+from die2rtl.pipeline import (CHANNELS, PITCHES, analyze, estimate_tilt, find_regions, iter_tiles, lattice, level,
                               merge_coarse, normalize_colors, periodicity_map)
 
 ARRAY = (320, 256, 384, 320)   # x, y, w, h
@@ -62,8 +62,20 @@ def test_finds_array_and_pitch(die, tmp_path):
     ix = min(x + w, ax + aw) - max(x, ax)
     iy = min(y + h, ay + ah) - max(y, ay)
     assert ix * iy / (w * h + aw * ah - ix * iy) > 0.7
-    # Any whole multiple of the pitch is a valid repeat.
-    assert all(got % true == 0 and got for got, true in zip(regions[0]["median_pitch_px"], PITCH))
+    assert regions[0]["median_pitch_px"] == list(PITCH)
+
+
+def test_grouped_cells_report_the_cell_pitch(tmp_path):
+    """A strap every 8 cells repeats more strongly than the cells; report the cell."""
+    rng = np.random.default_rng(4)
+    gray = cv2.resize(rng.integers(60, 190, (120, 160), np.uint8), (1280, 960),
+                      interpolation=cv2.INTER_NEAREST)
+    yy, xx = np.mgrid[:512, :640]
+    cells = (xx % 14 < 7) & (yy % 18 < 9)
+    gray[200:712, 320:960] = np.where(cells, 170, 80)
+    gray[200:712, 320:960][:, (xx[0] % 112) < 5] = 255     # strap: 8 cells + gap
+    top = run(cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR), tmp_path, save_tiles=False)["regions"][0]
+    assert top["median_pitch_px"] == pytest.approx([14, 18], abs=1)
 
 
 def test_flat_and_parallel_lines_are_not_arrays(tmp_path):
@@ -132,8 +144,8 @@ def test_merge_coarse():
 
 
 def _maps(score=0.0):
-    m = np.zeros((90, 90, 4), np.float32)
-    m[..., 0], m[..., 1:3] = score, 20
+    m = np.zeros((90, 90, CHANNELS), np.float32)
+    m[..., 0], m[..., PITCHES] = score, 20
     return m
 
 
