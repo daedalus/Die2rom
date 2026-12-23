@@ -1,0 +1,262 @@
+"""Tiled die-photo analysis.
+
+The detector looks for 2-D periodic texture (repeated cells), which can be
+measured from one photograph. It does not identify what a structure does.
+
+Measurements are made on windows laid out on one global grid. Tiles only decide
+which windows are computed together, so tile size never changes the result.
+"""
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import json
+import os
+import cv2
+import numpy as np
+
+WINDOWS_PER_SIDE = 24      # window size is about 1/24 of the longer image side
+WINDOW_RANGE = (48, 512)   # px
+MIN_LAG = 4                # px; shorter repeats are indistinguishable from blur
+LOW_CONTRAST_STD = 4.0     # grey levels; flatter windows get a score of 0
+
+
+def _starts(length, tile, step):
+    last = max(0, length - tile)
+    return sorted(set(range(0, last + 1, step)) | {last})
+
+
+def iter_tiles(image, tile, overlap):
+    """Yield (x, y, crop) for overlapping tiles that cover the whole image."""
+    if not 0 <= overlap < tile:
+        raise ValueError(f"overlap must be in [0, tile); got {overlap} for tile {tile}")
+    h, w = image.shape[:2]
+    for y in _starts(h, tile, tile - overlap):
+        for x in _starts(w, tile, tile - overlap):
+            yield x, y, image[y:y + tile, x:x + tile]
+
+
+def window_geometry(h, w):
+    """Return (window, stride) in px for an image of this size."""
+    size = int(np.clip(max(h, w) / WINDOWS_PER_SIDE, *WINDOW_RANGE))
+    size = max(8, min(size, h, w) // 8 * 8)
+    if size > min(h, w):
+        raise ValueError(f"Image is too small to analyze: {w}x{h}")
+    return size, size // 4
+
+
+def _axis_peak(profile):
+    """Prominence and lag of the best repeat in a 1-D autocorrelation profile.
+
+    Prominence is measured from the lowest point before the peak, so parallel
+    wires, which stay correlated along their length, score near 0 on that axis.
+    """
+    floor = np.minimum.accumulate(profile)
+    rise = profile - floor
+    rise[:MIN_LAG] = 0
+    # Only a true local maximum counts, not a slope cut off by the lag limit.
+    rise[-1] = 0
+    rise[1:-1][(profile[1:-1] < profile[:-2]) | (profile[1:-1] < profile[2:])] = 0
+    lag = int(np.argmax(rise))
+    return float(np.clip(rise[lag], 0, 1)), lag
+
+
+def _autocorrelate(patch):
+    """Autocorrelation of a square float32 patch, zero-padded, unit zero lag."""
+    n = patch.shape[0]
+    padded = np.zeros((2 * n, 2 * n), np.float32)
+    padded[:n, :n] = patch
+    spectrum = cv2.dft(padded, nonzeroRows=n)
+    acf = cv2.idft(cv2.mulSpectrums(spectrum, spectrum, 0, conjB=True))
+    return acf / max(float(acf[0, 0]), 1e-6)
+
+
+def window_metrics(win, taper, taper_acf):
+    """Return (lattice score, x pitch, y pitch, intensity std) for one window."""
+    win = win.astype(np.float32)
+    std = float(win.std())
+    if std < LOW_CONTRAST_STD:
+        return 0.0, 0, 0, std
+    n = win.shape[0]
+    # Remove shading larger than the lags of interest, then autocorrelate.
+    flat = (win - cv2.GaussianBlur(win, (0, 0), n / 8)) * taper
+    acf = _autocorrelate(flat)
+    m = n // 3
+    # +/-2 px across the axis tolerates slight rotation of the die.
+    band = np.arange(-2, 3)
+    along_x = (acf[band, :m] / taper_acf[band, :m]).max(axis=0)
+    along_y = (acf[:m, band] / taper_acf[:m, band]).max(axis=1)
+    px, lag_x = _axis_peak(along_x)
+    py, lag_y = _axis_peak(along_y)
+    return float(np.sqrt(px * py)), lag_x, lag_y, std
+
+
+def _measure(image, tile, size, stride):
+    """Measure every window on the grid, one tile per task."""
+    h, w = image.shape[:2]
+    rows, cols = (h - size) // stride + 1, (w - size) // stride + 1
+    maps = np.zeros((rows, cols, 4), np.float32)
+
+    hann = np.hanning(size + 2)[1:-1].astype(np.float32)
+    taper = np.outer(hann, hann)
+    taper_acf = _autocorrelate(taper)
+    per_tile = max(1, (tile - size) // stride + 1)   # windows per tile side
+
+    def run(origin):
+        r0, c0 = origin
+        r1, c1 = min(rows, r0 + per_tile), min(cols, c0 + per_tile)
+        oy, ox = r0 * stride, c0 * stride
+        crop = image[oy:(r1 - 1) * stride + size, ox:(c1 - 1) * stride + size]
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        for r in range(r0, r1):
+            for c in range(c0, c1):
+                y, x = r * stride - oy, c * stride - ox
+                maps[r, c] = window_metrics(gray[y:y + size, x:x + size], taper, taper_acf)
+
+    origins = [(r, c) for r in range(0, rows, per_tile) for c in range(0, cols, per_tile)]
+    with ThreadPoolExecutor(os.cpu_count()) as pool:
+        list(pool.map(run, origins))
+    return maps
+
+
+def periodicity_map(image, tile):
+    """Return (maps, window, stride); maps has shape (rows, cols, 4).
+
+    A second pass at half resolution covers repeats too long for the first.
+    Each cell keeps whichever pass scored higher.
+    """
+    h, w = image.shape[:2]
+    size, stride = window_geometry(h, w)
+    maps = _measure(image, tile, size, stride)
+    if min(h, w) // 2 >= size:
+        half = cv2.resize(image[:h // 2 * 2, :w // 2 * 2], (w // 2, h // 2),
+                          interpolation=cv2.INTER_AREA)
+        coarse = _measure(half, tile, size, stride)
+        coarse[..., 1:3] *= 2       # pitches back to source px
+        # Match cells by window centre: fine r*s + S/2, coarse 2*r*s + S.
+        pick = [np.clip(np.round((np.arange(n) - size / (2 * stride)) / 2), 0, m - 1).astype(int)
+                for n, m in zip(maps.shape[:2], coarse.shape[:2])]
+        coarse = coarse[np.ix_(*pick)]
+        better = coarse[..., 0] > maps[..., 0]
+        maps[better] = coarse[better]
+    return maps, size, stride
+
+
+def propose_regions(maps, size, stride, shape, threshold, min_area):
+    """Group neighbouring high-scoring windows into candidate regions."""
+    h, w = shape
+    score = cv2.blur(maps[..., 0], (3, 3))
+    mask = (score >= threshold).astype(np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=4)
+    # A window speaks for the stride-sized cell at its centre.
+    margin = (size - stride) // 2
+    regions = []
+    for i in range(1, count):
+        c, r, cw, ch, cells = (int(v) for v in stats[i])
+        area = cells * stride * stride
+        if area < min_area:
+            continue
+        x, y = c * stride + margin, r * stride + margin
+        member = maps[labels == i]
+        regions.append({
+            "bbox_xywh": [x, y, min(cw * stride, w - x), min(ch * stride, h - y)],
+            "area_px": area,
+            "bbox_fill": round(cells / (cw * ch), 3),
+            "periodicity_score": round(float(member[:, 0].mean()), 4),
+            "median_pitch_px": [int(np.median(member[:, 1])), int(np.median(member[:, 2]))],
+            "intensity_std": round(float(member[:, 3].mean()), 2),
+            "structure": "periodic_texture",
+            "semantic_label": "unclassified_candidate",
+            "evidence_mode": "image_only",
+        })
+    regions.sort(key=lambda r: -r["area_px"])
+    return [{"id": f"region_{i:04d}", **r} for i, r in enumerate(regions)]
+
+
+def _write_overviews(image, maps, regions, size, stride, out_dir):
+    h, w = image.shape[:2]
+    scale = min(1600 / max(h, w), 1.0)
+    dims = (max(1, round(w * scale)), max(1, round(h * scale)))
+    small = cv2.resize(image, dims, interpolation=cv2.INTER_AREA)
+
+    # Place each window's score at its centre; borders hold the nearest score.
+    margin = (size - stride) / 2
+    xs = np.clip((np.arange(dims[0]) / scale - margin) / stride - 0.5, 0, maps.shape[1] - 1)
+    ys = np.clip((np.arange(dims[1]) / scale - margin) / stride - 0.5, 0, maps.shape[0] - 1)
+    gx, gy = np.meshgrid(xs.astype(np.float32), ys.astype(np.float32))
+    score = cv2.remap(maps[..., 0].copy(), gx, gy, cv2.INTER_LINEAR)
+    heat = cv2.applyColorMap((np.clip(score, 0, 1) * 255).astype(np.uint8),
+                             cv2.COLORMAP_VIRIDIS)
+    cv2.imwrite(str(out_dir / "periodicity.png"), cv2.addWeighted(small, 0.4, heat, 0.6, 0))
+
+    for r in regions:
+        x, y, rw, rh = (round(v * scale) for v in r["bbox_xywh"])
+        label = r["id"].removeprefix("region_").lstrip("0") or "0"
+        cv2.rectangle(small, (x, y), (x + rw, y + rh), (0, 0, 255), 3)
+        for color, width in (((0, 0, 0), 5), ((255, 255, 255), 2)):
+            cv2.putText(small, label, (x + 6, y + 26), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.8, color, width, cv2.LINE_AA)
+    cv2.imwrite(str(out_dir / "overview.png"), small)
+
+
+def analyze(image_path, out_dir, tile=1024, overlap=128, min_area=None,
+            threshold=0.35, save_tiles=True):
+    image_path, out_dir = Path(image_path), Path(out_dir)
+    image = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
+    if image is None:
+        raise ValueError(f"Could not read image: {image_path}")
+    h, w = image.shape[:2]
+    if min_area is None:
+        min_area = h * w // 400     # 0.25 % of the image
+    tiles = iter_tiles(image, tile, overlap)
+    first = next(tiles)             # rejects a bad tile/overlap before any work
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    maps, size, stride = periodicity_map(image, tile)
+    regions = propose_regions(maps, size, stride, (h, w), threshold, min_area)
+
+    tile_count = 0
+    if save_tiles:
+        tile_dir = out_dir / "tiles"
+        tile_dir.mkdir(exist_ok=True)
+        for stale in tile_dir.glob("tile_*_x*_y*.png"):
+            stale.unlink()
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        for x, y, crop in (first, *tiles):
+            enhanced = clahe.apply(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY))
+            cv2.imwrite(str(tile_dir / f"tile_{tile_count:05d}_x{x}_y{y}.png"), enhanced)
+            tile_count += 1
+
+    _write_overviews(image, maps, regions, size, stride, out_dir)
+    metadata = {
+        "input": image_path.name,
+        "width_px": w, "height_px": h,
+        "tile_size": tile, "overlap": overlap, "tiles_written": tile_count,
+        "window_px": size, "stride_px": stride,
+        "threshold": threshold, "min_area_px": min_area,
+        "region_count": len(regions),
+        "warning": "Regions are heuristic image structures, not verified circuit blocks.",
+        "regions": regions,
+    }
+    (out_dir / "regions.json").write_text(json.dumps(metadata, indent=2) + "\n")
+    (out_dir / "candidate.v").write_text(verilog_scaffold(regions))
+    print(f"Image: {w}x{h}; window: {size}px; tiles written: {tile_count}; "
+          f"candidate regions: {len(regions)}")
+    print(f"Results: {out_dir.resolve()}")
+    return metadata
+
+
+def verilog_scaffold(regions):
+    return f"""// Die2RTL generated scaffold
+// Candidate image regions: {len(regions)}
+// No electrical connectivity has been established.
+// Do not treat this module as recovered chip RTL.
+module die2rtl_candidate (
+    input  wire clk,
+    input  wire rst_n,
+    input  wire [7:0] observed_inputs,
+    output wire [7:0] observed_outputs
+);
+    // TODO: Replace only after netlist evidence and validation.
+    assign observed_outputs = 8'h00;
+endmodule
+"""
