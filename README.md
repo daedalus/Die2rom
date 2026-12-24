@@ -1,6 +1,6 @@
-# Die2RTL — image-to-circuit reverse-engineering prototype
+# die2rom — image-to-circuit reverse-engineering prototype
 
-**Status:** research prototype, not a transistor extractor and not a claim of recovered RTL.
+**Status:** research prototype, not a transistor extractor and not a claim of a recovered circuit.
 The one exception is mask ROM contents; see [Read a mask ROM](#read-a-mask-rom).
 
 This version is an auditable image-analysis front end. It:
@@ -33,7 +33,7 @@ pip install -r requirements.txt
 ## Run
 
 ```bash
-python -m die2rtl.cli path/to/die.png --out runs/die1 --tile 1024 --overlap 128
+python -m die2rom.cli path/to/die.png --out runs/die1 --tile 1024 --overlap 128
 ```
 
 Options: `--threshold` (periodicity score needed to join a region, default 0.35),
@@ -49,18 +49,18 @@ Outputs:
 - `regions.json`: source-pixel coordinates, score, pitch and confidence for each region.
   On a leveled photo `corners_xy` is the exact box and `bbox_xywh` its upright bounds
 - `tiles/`: enhanced tiles for inspection
-- `candidate.v`: safe RTL scaffold (no invented logic)
+- `candidate.v`: safe Verilog scaffold (no invented logic)
 
 Tests: `pip install pytest && python -m pytest` (one test needs Icarus Verilog and is skipped
 without it)
 
 ## Read a mask ROM
 
-If each programmed cell shows a visible mark, `die2rtl.rom` can read the bits and write a real
+If each programmed cell shows a visible mark, `die2rom.rom` can read the bits and write a real
 Verilog ROM:
 
 ```bash
-python -m die2rtl.rom die.jpg --box 3118 3221 2652 1554 --rows 64 --cols 128 --layout tms1000 --out runs/rom
+python -m die2rom.rom die.jpg --box 3118 3221 2652 1554 --rows 64 --cols 128 --layout tms1000 --out runs/rom
 ```
 
 You supply the box around the array, cut to within about a cell, and the number of rows and columns
@@ -91,7 +91,7 @@ says where ground lines sit, if you know (`16 8` on the TMS1000).
 On some chips every contact serves two bits, one above it and one below. Add `--pairs` for those:
 
 ```bash
-python -m die2rtl.rom rom20x7.tif --box 270 400 6590 2360 --rows 256 --cols 544 --pairs --layout myk82 --out runs/myk82
+python -m die2rom.rom rom20x7.tif --box 270 400 6590 2360 --rows 256 --cols 544 --pairs --layout myk82 --out runs/myk82
 ```
 
 `--rows` counts bits, so there is one more row of contacts than half of it. The reader finds gaps between
@@ -159,7 +159,7 @@ cannot show the contents of an EPROM or flash memory, which hold charge, not sha
 
 - Candidate regions are image-structure hypotheses, not labels such as ROM, RAM, CPU, or ALU.
 - A single top-metal die image generally cannot expose transistor connectivity.
-- `candidate.v` is intentionally a stub. Generating functional RTL requires extracted connectivity and validated logic, not visual resemblance.
+- `candidate.v` is intentionally a stub. Generating a working circuit requires extracted connectivity and validated logic, not visual resemblance.
 - Use multiple delayered images (one per layer) and physical scale calibration for serious netlist reconstruction.
 
 ## Known limits

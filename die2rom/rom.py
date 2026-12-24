@@ -692,7 +692,7 @@ def verilog(words, width, note):
     bits = max(1, (depth - 1).bit_length())
     digits = (width + 3) // 4
     lines = [f"// {line}" for line in note] + [
-        "module die2rtl_rom (",
+        "module die2rom (",
         "    input  wire clk,",
         f"    input  wire [{bits - 1}:0] addr,",
         f"    output reg  [{width - 1}:0] data",
@@ -752,7 +752,7 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
     doubt = (np.abs(z) < UNSURE) | (oddness > ODD)
     unsure = np.argwhere(doubt)
 
-    note = ["Die2RTL ROM contents, read from a photo. Not verified against the chip.",
+    note = ["die2rom ROM contents, read from a photo. Not verified against the chip.",
             f"{rows} x {cols} cells, {len(unsure)} uncertain (see rom.json).",
             f"A visible mark reads as {0 if invert else 1}."]
     if layout in CHIP_LAYOUTS:
@@ -816,7 +816,7 @@ def main():
     p.add_argument("--column-gap", type=int, nargs=2, metavar=("EVERY", "FIRST"),
                    help="where ground lines sit, if known: an extra gap every EVERY columns, the "
                         "first after FIRST (16 8 on the TMS1000; default: found from the photo)")
-    p.add_argument("--out", type=Path, default=Path("die2rtl_rom"))
+    p.add_argument("--out", type=Path, default=Path("die2rom_out"))
     p.add_argument("--invert", action="store_true", help="read a mark as 0 instead of 1")
     p.add_argument("--layout", choices=["raw", *CHIP_LAYOUTS, "solve"], default="raw",
                    help="raw: one word per physical row; tms1000 (also TMS1100), tms1400 (also "

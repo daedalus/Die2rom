@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 import pytest
 
-from die2rtl.rom import (CHIP_LAYOUTS, ODD, PAIR_LAYOUTS, UNSURE, myk82_words, parse_known,
+from die2rom.rom import (CHIP_LAYOUTS, ODD, PAIR_LAYOUTS, UNSURE, myk82_words, parse_known,
                          read_bits, read_pairs, read_rom, solve_layout, tms0980_words, tms1000_bytes, tms1400_bytes,
                          tms1700_bytes, verilog)
 
@@ -171,7 +171,7 @@ def test_nine_bit_words_in_the_files(tmp_path, monkeypatch):
     # The photo reader has its own tests; hand over a clean read here.
     read = (np.where(bits, 1.0, -1.0), np.arange(144) * 10, np.arange(128) * 10,
             np.ones(bits.shape), [])
-    monkeypatch.setattr("die2rtl.rom.read_bits", lambda *_: read)
+    monkeypatch.setattr("die2rom.rom.read_bits", lambda *_: read)
     read_rom(tmp_path / "die.png", tmp_path, 128, 144, layout="tms0980")
     words = tms0980_words(bits)
     data = (tmp_path / "rom.bin").read_bytes()
@@ -206,7 +206,7 @@ def test_verilog_returns_the_words(tmp_path):
     words = [int(v) for v in np.random.default_rng(8).integers(0, 1 << 60, 100)]
     (tmp_path / "rom.v").write_text(verilog(words, 70, ["note"]))
     (tmp_path / "tb.v").write_text("""module tb; reg clk=0; reg [6:0] a; wire [69:0] d; integer i;
-      die2rtl_rom r(clk,a,d);
+      die2rom r(clk,a,d);
       initial for (i=0;i<100;i=i+1) begin a=i; #1 clk=1; #1 clk=0; $display("%h", d); end
     endmodule""")
     subprocess.run(["iverilog", "-o", "sim", "rom.v", "tb.v"], cwd=tmp_path, check=True)
@@ -388,7 +388,7 @@ def test_pairs_files_agree(tmp_path, monkeypatch):
     cv2.imwrite(str(tmp_path / "die.png"), np.zeros((520, 1100, 3), np.uint8))
     xs, ys = np.meshgrid(np.arange(544) * 2.0, np.arange(256) * 2.0)
     read = (np.where(bits, 1.0, -1.0), xs, ys, np.ones(bits.shape), [])
-    monkeypatch.setattr("die2rtl.rom.read_pairs", lambda *_: read)
+    monkeypatch.setattr("die2rom.rom.read_pairs", lambda *_: read)
     *_, report = read_rom(tmp_path / "die.png", tmp_path, 256, 544, layout="myk82", pairs=True)
     words = myk82_words(bits)
     assert (tmp_path / "rom.bin").read_bytes() == b"".join(int(w).to_bytes(4, "big") for w in words)
