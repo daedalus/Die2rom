@@ -1231,7 +1231,8 @@ def main():
     except ValueError as error:
         p.error(str(error))
     if args.ledger:
-        ledger.add(args.ledger, args.image, "read", rom=f"{args.out.resolve().name}/rom.bin")
+        ledger.add(args.ledger, args.image, "read", rom=f"{args.out.resolve().name}/rom.bin",
+                   rom_sha1=ledger.file_sha1(args.out / "rom.bin"))
     total = report["rows"] * report["cols"]
     print(f"read {total} bits, {report['uncertain_count']} uncertain; "
           f"check {args.out / 'rom_overlay.png'}")

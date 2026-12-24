@@ -205,8 +205,11 @@ python -m die2rom.rom a.jpg --rows 64 --cols 128 --ledger ledger.csv   # stops i
 python crawl.py zeptobars --ledger ledger.csv                          # does not keep known photos
 ```
 
-`rom.py --again` reads a known photo anyway. The columns are `sha1`, `result` (`read` or `unreadable`), `rom`,
-`photo` (its address) and `note`. A copy that was resized or saved again has another hash and counts as new.
+`rom.py --again` reads a known photo anyway. The columns are `sha1` (the photo),
+`rom_sha1` (the ROM read from it), `result` (`read` or `unreadable`), `rom`, `photo`
+(the photo's address) and `note`. A copy that was resized or saved again has another
+hash and counts as new. `die2rom.ledger --add` takes `--rom-sha1` for the ROM hash;
+`die2rom.rom --ledger` records the hash of the `rom.bin` it writes.
 
 ## Collect die photos
 

@@ -1,4 +1,5 @@
 """Ledger tests: which photos were already processed, told by hash."""
+import hashlib
 import sys
 
 import cv2
@@ -8,6 +9,7 @@ import pytest
 from die2rom import ledger, rom
 
 SHA1_OF_ABC = "a9993e364706816aba3e25717850c26c9cd0d89d"
+SHA1_OF_ROM = hashlib.sha1(b"rom").hexdigest()
 
 
 def _photo(tmp_path, name="a.jpg", data=b"abc"):
@@ -18,12 +20,37 @@ def _photo(tmp_path, name="a.jpg", data=b"abc"):
 
 def test_records_a_photo_by_hash(tmp_path):
     book, photo = tmp_path / "ledger.csv", _photo(tmp_path)
-    assert ledger.add(book, photo, "read", rom="a.bin", photo="https://dies.test/a.jpg")
+    assert ledger.add(book, photo, "read", rom="a.bin", rom_sha1=SHA1_OF_ROM,
+                       photo="https://dies.test/a.jpg")
     (row,) = ledger.load(book)[SHA1_OF_ABC]
-    assert (row["result"], row["rom"], row["photo"]) == ("read", "a.bin", "https://dies.test/a.jpg")
+    assert (row["result"], row["rom"], row["rom_sha1"], row["photo"]) == (
+        "read", "a.bin", SHA1_OF_ROM, "https://dies.test/a.jpg")
 
     # The name does not matter, only the content.
     assert ledger.lookup(book, _photo(tmp_path, "renamed.png")) == [row]
+
+
+def test_records_the_rom_hash_from_the_command(tmp_path, monkeypatch, capsys):
+    book, photo = tmp_path / "ledger.csv", _photo(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["ledger", str(book), str(photo), "--add", "read",
+                                        "--rom", "a.bin", "--rom-sha1", SHA1_OF_ROM])
+    ledger.main()
+    assert ledger.load(book)[SHA1_OF_ABC][0]["rom_sha1"] == SHA1_OF_ROM
+
+
+@pytest.mark.parametrize("bad", ["not a hash", "A" * 40, "0" * 39])
+def test_refuses_a_bad_rom_hash(tmp_path, bad):
+    book, photo = tmp_path / "ledger.csv", _photo(tmp_path)
+    with pytest.raises(ValueError):
+        ledger.add(book, photo, "read", rom="a.bin", rom_sha1=bad)
+    assert not book.exists()
+
+
+def test_refuses_a_bad_rom_hash_in_a_file(tmp_path):
+    book = tmp_path / "ledger.csv"
+    book.write_text(f"sha1,rom_sha1,result,rom,photo,note\n{SHA1_OF_ABC},nope,read,a.bin,,\n")
+    with pytest.raises(ValueError):
+        ledger.load(book)
 
 
 def test_other_photos_stay_unknown(tmp_path):
@@ -92,7 +119,9 @@ def test_reader_does_not_repeat_a_photo(tmp_path, monkeypatch, capsys):
     argv = ["rom", str(path), "--rows", "6", "--cols", "8", "--out", str(out), "--ledger", str(book)]
     monkeypatch.setattr(sys, "argv", argv)
     rom.main()
-    assert [row["rom"] for row in ledger.lookup(book, path)] == ["out/rom.bin"]
+    rows = ledger.lookup(book, path)
+    assert [row["rom"] for row in rows] == ["out/rom.bin"]
+    assert rows[0]["rom_sha1"] == ledger.file_sha1(out / "rom.bin")
 
     with pytest.raises(SystemExit):
         rom.main()

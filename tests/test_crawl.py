@@ -280,7 +280,7 @@ def test_site_patterns(name, url, kind):
 
 def test_leaves_out_photos_in_the_ledger(tmp_path, site):
     book = tmp_path / "ledger.csv"
-    book.write_text(f"sha1,result,rom,photo,note\n{hashlib.sha1(PHOTO).hexdigest()},read,a.bin,,\n")
+    book.write_text(f"sha1,rom_sha1,result,rom,photo,note\n{hashlib.sha1(PHOTO).hexdigest()},,read,a.bin,,\n")
     pages = {"https://dies.test/": _page("old.jpg", "new.jpg"), "https://dies.test/old.jpg": _photo(),
              "https://dies.test/new.jpg": _photo(PHOTO[:-1] + b"!")}
     done = crawl.ledger_hashes(book)
