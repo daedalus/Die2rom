@@ -2,7 +2,8 @@
 
 The list is a CSV file with one line per photo and ROM, with the SHA-1 of both the
 photo and the ROM read from it. Lines are only ever added, so several runs can share
-one file. Uses only the standard library.
+one file; only a ledger from before rom_sha1 is rewritten once, when something is added.
+Uses only the standard library.
 """
 import argparse
 import csv
@@ -12,6 +13,7 @@ import re
 from pathlib import Path
 
 FIELDS = ("sha1", "rom_sha1", "result", "rom", "photo", "note")
+OLD_FIELDS = ("sha1", "result", "rom", "photo", "note")     # before rom_sha1 was added
 RESULTS = ("read", "unreadable")    # bits came out of it, or it was looked at and none can be read
 CHUNK = 1 << 20                     # bytes hashed at a time
 
@@ -35,9 +37,10 @@ def load(book):
     known = {}
     with Path(book).open(newline="", encoding="utf-8") as handle:
         reader = csv.DictReader(handle)
-        if tuple(reader.fieldnames or ()) != FIELDS:
+        if tuple(reader.fieldnames or ()) not in (FIELDS, OLD_FIELDS):
             raise ValueError(f"not a ledger: {book}")
         for row in reader:
+            row.setdefault("rom_sha1", "")
             if (None in row or None in row.values()
                     or not _is_hash(row["sha1"])
                     or (row["rom_sha1"] and not _is_hash(row["rom_sha1"]))):
@@ -51,8 +54,28 @@ def lookup(book, image):
     return load(book).get(file_sha1(image), [])
 
 
+def _upgrade(book):
+    """Give a ledger from before rom_sha1 that column, left empty; others stay as they are."""
+    with book.open(newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        if tuple(reader.fieldnames or ()) != OLD_FIELDS:
+            return
+        rows = list(reader)
+
+    # Swapped in whole, so a crash cannot leave half a ledger.
+    fresh = book.with_name(book.name + ".new")
+    with fresh.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, FIELDS, restval="", lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
+    fresh.replace(book)
+
+
 def add(book, image, result, rom="", photo="", note="", rom_sha1=""):
-    """Add a line for this image. Returns False if the same result is already there."""
+    """Add a line for this image. Returns False if the same result is already there.
+
+    The same ROM name with another rom_sha1 is another result.
+    """
     if result not in RESULTS:
         raise ValueError(f"result must be one of: {', '.join(RESULTS)}")
     # One line per entry, whatever the text holds.
@@ -61,8 +84,11 @@ def add(book, image, result, rom="", photo="", note="", rom_sha1=""):
     if rom_sha1 and not _is_hash(rom_sha1):
         raise ValueError("rom_sha1 must be 40 lowercase hex characters")
     book, digest = Path(book), file_sha1(image)
-    if any((row["result"], row["rom"]) == (result, rom) for row in load(book).get(digest, [])):
+    if any((row["result"], row["rom"]) == (result, rom) and rom_sha1 in ("", row["rom_sha1"])
+           for row in load(book).get(digest, [])):
         return False
+    if book.exists():
+        _upgrade(book)
 
     # Written in one go, so runs side by side do not mix their lines.
     text = io.StringIO()
