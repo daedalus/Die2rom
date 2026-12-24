@@ -68,6 +68,41 @@ def test_one_photo_can_hold_several_roms(tmp_path):
     assert [row["rom"] for row in ledger.lookup(book, photo)] == ["a.bin", "b.bin"]
 
 
+def test_regression_changed_read_gets_a_line(tmp_path):
+    # Read again with other bits under the same name: the old ROM hash alone would mislead.
+    book, photo = tmp_path / "ledger.csv", _photo(tmp_path)
+    other = hashlib.sha1(b"other rom").hexdigest()
+    assert ledger.add(book, photo, "read", rom="a.bin", rom_sha1=SHA1_OF_ROM)
+    assert ledger.add(book, photo, "read", rom="a.bin", rom_sha1=other)
+    assert not ledger.add(book, photo, "read", rom="a.bin", rom_sha1=other)
+
+    # Without a hash there is nothing new to record.
+    assert not ledger.add(book, photo, "read", rom="a.bin")
+    assert [row["rom_sha1"] for row in ledger.lookup(book, photo)] == [SHA1_OF_ROM, other]
+
+
+OLD_LEDGER = (f'sha1,result,rom,photo,note\n{"1" * 40},read,b.bin,,"one, two"\n'
+              f"{SHA1_OF_ABC},read,a.bin,https://dies.test/a.jpg,\n{'1' * 40},unreadable,,,dirt")
+
+
+def test_regression_old_ledger_is_accepted(tmp_path):
+    book, photo = tmp_path / "ledger.csv", _photo(tmp_path)
+    book.write_text(OLD_LEDGER)
+    (row,) = ledger.lookup(book, photo)
+    assert (row["rom"], row["rom_sha1"]) == ("a.bin", "")
+    assert book.read_text() == OLD_LEDGER              # looking changes nothing
+    assert not ledger.add(book, photo, "read", rom="a.bin")
+    assert book.read_text() == OLD_LEDGER
+
+    # Adding brings it to the new columns, with every line kept in order.
+    assert ledger.add(book, photo, "read", rom="a.bin", rom_sha1=SHA1_OF_ROM)
+    lines = book.read_text().splitlines()
+    assert lines[0] == ",".join(ledger.FIELDS)
+    assert [line.split(",")[0] for line in lines[1:]] == ["1" * 40, SHA1_OF_ABC, "1" * 40, SHA1_OF_ABC]
+    assert ledger.load(book)["1" * 40][0]["note"] == "one, two"
+    assert [path.name for path in tmp_path.iterdir() if "ledger" in path.name] == ["ledger.csv"]
+
+
 def test_hostile_text_stays_in_its_row(tmp_path):
     # Adversarial: line breaks, quotes and commas must not forge or break rows.
     book, photo = tmp_path / "ledger.csv", _photo(tmp_path)

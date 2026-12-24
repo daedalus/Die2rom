@@ -209,7 +209,8 @@ python crawl.py zeptobars --ledger ledger.csv                          # does no
 `rom_sha1` (the ROM read from it), `result` (`read` or `unreadable`), `rom`, `photo`
 (the photo's address) and `note`. A copy that was resized or saved again has another
 hash and counts as new. `die2rom.ledger --add` takes `--rom-sha1` for the ROM hash;
-`die2rom.rom --ledger` records the hash of the `rom.bin` it writes.
+`die2rom.rom --ledger` records the hash of the `rom.bin` it writes. Reading a photo again with other bits
+adds a line. A ledger without the `rom_sha1` column still works, and gets it when something is added.
 
 ## Collect die photos
 
