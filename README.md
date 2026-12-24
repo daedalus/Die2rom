@@ -101,6 +101,25 @@ columns itself and follows small steps where a photo was stitched. `--cols` incl
 hold contacts; the MYK-82 has one on either side of every 32 columns, and its layout drops them. In
 `rom.json` the positions are then averages per row and column.
 
+Many ROMs are split into banks with decoders or drivers between them. Give one `--box` per bank, in any
+order; `--rows` and `--cols` then count the bits of one bank, which must be the same for all:
+
+```bash
+python -m die2rom.rom die.jpg --box 900 400 2600 1500 --box 4100 400 2600 1500 --rows 64 --cols 64 --layout tms1000
+```
+
+The banks are read one by one and joined as they lie on the die, before `--layout` applies. Mirrored banks
+are not turned back. A mark gets the same value in every bank, even where most bits of one are set: banks
+are compared by the edges a mark has, and the rarer kind over all banks counts as the mark. If marks look
+different from bank to bank, all banks are also read together on one shared grid, which helps under the
+color fringes of a thin film. `rom.json` lists `bank_quality` from top left to bottom right, and
+`banks_alike`; below 0.6 the tool warns.
+
+An array with a gap every few rows can be read the same way, one box per block. On part of the Soviet
+581RU2 ([photo](http://www.1801bm1.com/files/retro/581/images/581ru2u.jpg), 22 blocks of 8 × 24 bits),
+reading each block alone gave 2206 wrong bits of 4224. Together it was 1, and that one was listed as
+uncertain. This was the photo the method was built on, so expect less elsewhere.
+
 `--layout solve --known 0x31,0x10:0x80:0x80` finds the byte order from a few bytes you expect,
 such as a first instruction. It tries every rotation and flip, inverted or not, with the five
 column layouts of John McMaster's [zorrom](https://github.com/JohnDMcMaster/zorrom) (BSD-2), and
@@ -169,6 +188,33 @@ The orders of the TMS1500, TP0320 and TP0456 are not known either, so only their
 Rows that are nearly all full and all empty in turn look like wiring and can be misread.
 The uncertain list misses more errors when a photo is badly damaged or the grid is wrong. A photo
 cannot show the contents of an EPROM or flash memory, which hold charge, not shapes.
+
+## Collect die photos
+
+`die2rom.crawl` collects die photos from the public sites used for this project. It needs only Python 3.9
+or later, so `die2rom/crawl.py` can be copied to another machine and run there by itself:
+
+```bash
+python crawl.py --list                                # the sites, with what to expect from each
+python crawl.py zeptobars 1801bm1 --dry-run           # only list the photos
+python crawl.py all --out die_photos --contact you@example.com
+```
+
+For each site it writes `images/`, `manifest.csv` (file, URL, page, size, SHA-1, time) and `skipped.csv`
+(what was left out and why). Run it again to continue; photos in the manifest are not fetched twice.
+`--match`, `--max-pages`, `--max-images`, `--min-kb` and `--max-mb` narrow it down. A whole site can take
+many gigabytes.
+
+- It reads each host's `robots.txt` first (as in RFC 9309), also for image hosts and redirects, and never
+  requests what is forbidden there. If the rules cannot be read, it leaves the host alone.
+- It asks for one thing at a time per host, 3 s apart (`--delay`), or slower if `Crawl-delay` says so. It
+  waits as long as `Retry-After` asks, and stops at a host that refuses three times in a row.
+- It calls itself `die-photo-crawler` and does not get around bot checks or blocks.
+- CPU Graveyard (`happytrees`) forbids the folder its photos are in, so they are only listed. ZeptoBars
+  forbids image names starting with `s` or `i`, among others. siliconpr0n.org and Visual 6502 at times show
+  a bot check; `archive` reads the Internet Archive's copy of siliconpr0n.org.
+
+`robots.txt` is not a license: check each site's terms before you republish a photo.
 
 ## Important interpretation rules
 

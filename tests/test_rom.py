@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 import pytest
 
-from die2rom.rom import (CHIP_LAYOUTS, N, ODD, PAIR_LAYOUTS, POOR, UNSURE, _check_halves, myk82_words, parse_known,
+from die2rom.rom import (ALIKE, CHIP_LAYOUTS, N, ODD, PAIR_LAYOUTS, POOR, UNSURE, _check_halves, myk82_words, parse_known,
                          read_bits, read_pairs, read_rom, solve_layout, tms0980_words, tms1000_bytes, tms1400_bytes,
                          tms1700_bytes, verilog)
 
@@ -504,3 +504,135 @@ def test_pairs_files_agree(tmp_path, monkeypatch):
     assert f"12'd4095: data <= 32'h{words[4095]:08x};" in (tmp_path / "rom.v").read_text()
     assert len(report["column_x"]) == 544 and len(report["row_y"]) == 256
     assert "myk82" in PAIR_LAYOUTS and (tmp_path / "rom_overlay.png").exists()
+
+
+def _bank_photo(grid, space=120, **options):
+    """Draw banks of bits apart from each other; returns the photo and one box per bank."""
+    photos = [[_photo(bits, margin=4, seed=10 * r + c, **options) for c, bits in enumerate(line)]
+              for r, line in enumerate(grid)]
+    h, w = photos[0][0].shape[:2]
+    image = np.full((len(grid) * (h + space), len(grid[0]) * (w + space), 3), (60, 120, 150), np.uint8)
+    boxes = []
+    for r, line in enumerate(photos):
+        for c, photo in enumerate(line):
+            y, x = r * (h + space) + 20, c * (w + space) + 30
+            image[y:y + h, x:x + w] = photo
+            boxes.append([x, y, w, h])
+    return image, boxes
+
+
+def _read_banks(tmp_path, image, boxes, rows=16, cols=32, **options):
+    cv2.imwrite(str(tmp_path / "die.png"), image)
+    return read_rom(tmp_path / "die.png", tmp_path / "out", rows, cols, boxes, **options)
+
+
+def test_joins_banks_as_they_lie_on_the_die(tmp_path):
+    grid = [[_bits(16, 32, seed=10 * r + c) for c in range(3)] for r in range(2)]
+    image, boxes = _bank_photo(grid)
+    # The order in which the boxes are given does not matter.
+    bits, _, report = _read_banks(tmp_path, image, [boxes[i] for i in (4, 0, 5, 2, 1, 3)])
+    assert (bits == np.block(grid)).all()
+    assert (report["rows"], report["cols"], report["banks"]) == (32, 96, [2, 3])
+    assert report["boxes_xywh"] == boxes and len(report["bank_quality"]) == 6
+    assert len(report["column_x"]) == 96 and np.all(np.diff(report["column_x"]) > 0)
+    assert boxes[4][0] < report["column_x"][32] < boxes[4][0] + 20
+
+
+def test_a_bank_full_of_marks_keeps_its_polarity(tmp_path):
+    # Read alone, the rarer kind is the mark, so the second bank would come out inverted.
+    grid = [[_bits(16, 32, seed=1, share=0.3)], [_bits(16, 32, seed=2, share=0.75)], [_bits(16, 32, seed=3, share=0.3)]]
+    image, boxes = _bank_photo(grid)
+    x, y, w, h = boxes[1]
+    alone, *_ = read_bits(image[y:y + h, x:x + w], 16, 32)
+    assert ((alone > 0) != grid[1][0]).all()
+    bits, *_ = _read_banks(tmp_path, image, boxes)
+    assert (bits == np.block(grid)).all()
+
+
+def test_mirrored_and_recoloured_banks_agree(tmp_path):
+    grid = [[_bits(16, 32, seed=4, share=0.3), _bits(16, 32, seed=5, share=0.65)]]
+    image, boxes = _bank_photo(grid)
+    x, y, w, h = boxes[1]
+    image[y:y + h, x:x + w] = np.clip(image[y:y + h, x:x + w][::-1, ::-1] * 0.8 + 30, 0, 255)
+    bits, *_ = _read_banks(tmp_path, image, boxes)
+    assert (bits == np.hstack([grid[0][0], grid[0][1][::-1, ::-1]])).all()
+
+
+def test_one_box_reads_as_before(tmp_path):
+    bits = _bits(16, 32, seed=6)
+    image, boxes = _bank_photo([[bits]])
+    *_, one = _read_banks(tmp_path, image, boxes[0])
+    *_, listed = _read_banks(tmp_path, image, boxes)
+    assert one == listed and one["banks"] == [1, 1] and one["box_xywh"] == boxes[0]
+
+
+@pytest.mark.parametrize("change, message", [
+    (lambda b: b[:3], "same number"), (lambda b: b[:3] + [b[0]], "overlap"),
+    (lambda b: [[-5, *b[0][1:]], b[1]], "inside"),
+    (lambda b: [b[0], [b[1][0] - 60, b[1][1] + 260, *b[1][2:]]], "line up")])
+def test_banks_must_form_a_grid(tmp_path, change, message):
+    grid = [[_bits(16, 32, seed=c) for c in range(2)] for _ in range(2)]
+    image, boxes = _bank_photo(grid)
+    with pytest.raises(ValueError, match=message):
+        _read_banks(tmp_path, image, change(boxes))
+
+
+def test_names_the_bank_that_cannot_be_read(tmp_path):
+    grid = [[_bits(16, 32, seed=1), _bits(16, 32, seed=2)]]
+    image, boxes = _bank_photo(grid)
+    x, y, w, h = boxes[1]
+    image[y:y + h, x:x + w] = 90
+    with pytest.raises(ValueError, match="bank 2"):
+        _read_banks(tmp_path, image, boxes)
+
+
+def test_banks_fit_a_chip_layout(tmp_path):
+    bits = _bits(64, 128, seed=8)
+    image, boxes = _bank_photo([[bits[:, :64], bits[:, 64:]]])
+    _read_banks(tmp_path, image, boxes, 64, 64, layout="tms1000")
+    assert (tmp_path / "out" / "rom.bin").read_bytes() == tms1000_bytes(bits).tobytes()
+
+
+def _film_banks(grid, pitch=16, space=60, noise=30, outline=0.7):
+    """Banks under an uneven film: the colors in and around marks drift, only their outline stays."""
+    rows, cols = grid[0][0].shape
+    h, w = rows * pitch + 8, cols * pitch + 8
+    image = np.full((len(grid) * (h + space), len(grid[0]) * (w + space), 3), 120, np.uint8)
+    y, x = np.mgrid[:h, :w]
+    boxes = []
+    for i, bits in enumerate(bits for line in grid for bits in line):
+        rng = np.random.default_rng(i)
+
+        def film():
+            return np.dstack([130 + 60 * np.sin(rng.uniform(-1, 1) * x / 40 + rng.uniform(-1, 1) * y / 40
+                                                + rng.uniform(0, 6)) for _ in range(3)])
+        around, inside = film(), film()
+        for r, c in np.argwhere(bits):
+            area = np.s_[r * pitch + 7:r * pitch + 17, c * pitch + 7:c * pitch + 17]
+            around[area] *= outline
+            core = np.s_[area[0].start + 2:area[0].stop - 2, area[1].start + 2:area[1].stop - 2]
+            around[core] = inside[core]
+        photo = np.clip(cv2.GaussianBlur(around + rng.normal(0, noise, around.shape), (0, 0), 0.8), 0, 255)
+        top, left = i // len(grid[0]) * (h + space) + 10, i % len(grid[0]) * (w + space) + 10
+        image[top:top + h, left:left + w] = photo
+        boxes.append([left, top, w, h])
+    return image, boxes
+
+
+def test_banks_under_thin_film_help_each_other(tmp_path):
+    grid = [[_bits(8, 24, seed=10 * r + c, share=0.35) for c in range(2)] for r in range(3)]
+    image, boxes = _film_banks(grid)
+    alone = [read_bits(image[y:y + h, x:x + w], 8, 24)[0] > 0 for x, y, w, h in boxes]
+    alone = np.block([alone[i:i + 2] for i in range(0, 6, 2)])
+    assert (alone != np.block(grid)).sum() > 50
+    bits, _, report = _read_banks(tmp_path, image, boxes, 8, 24)
+    assert (bits != np.block(grid)).sum() <= 2 and report["banks_alike"] >= ALIKE
+
+
+def test_banks_without_marks_are_doubted(tmp_path):
+    image, boxes = _bank_photo([[np.zeros((8, 24), bool) for _ in range(2)] for _ in range(3)], noise=25)
+    try:
+        *_, report = _read_banks(tmp_path, image, boxes, 8, 24)
+    except ValueError:
+        return
+    assert report["banks_alike"] < ALIKE or report["quality"] < POOR

@@ -42,6 +42,9 @@ BAND = 24              # rows of contacts used to place the columns
 DRIFT_BLOCK = (6, 8)   # rows and columns of contacts that drift together, as in a stitched photo
 PAIR_DRIFT = 0.45      # how far a block may move from its neighbours, in pitches
 BLANK = 0.05            # a column with a smaller share of marks counts as nearly blank
+ALIKE = 0.6             # marks of two banks that look less alike than this were not both read right
+SAME = 0.9             # banks at least this alike need not be read together
+LEADS = 3              # best banks whose grid is tried on all others
 WORD_BITS = 8          # bits per word the layout solver assembles
 SOLVE_LIST = 10        # best solver candidates kept in rom.json
 # Bit orders tried by the solver, with the names John McMaster's zorrom gives them.
@@ -844,6 +847,172 @@ def _grid(xs, ys):
     return (xs, ys) if np.ndim(xs) == 2 else np.meshgrid(xs, ys)
 
 
+def bank_grid(boxes):
+    """Sort boxes into rows and columns of banks: a list of rows, each a list of boxes."""
+    boxes = [tuple(int(v) for v in box) for box in boxes]
+    for i, (x, y, w, h) in enumerate(boxes):
+        for x2, y2, w2, h2 in boxes[:i]:
+            if x < x2 + w2 and x2 < x + w and y < y2 + h2 and y2 < y + h:
+                raise ValueError("the --box banks overlap")
+
+    # A bank belongs to the row whose first bank spans its middle.
+    lines = []
+    for box in sorted(boxes, key=lambda b: b[1]):
+        middle = box[1] + box[3] / 2
+        line = next((row for row in lines if row[0][1] <= middle < row[0][1] + row[0][3]), None)
+        if line is None:
+            lines.append([box])
+        else:
+            line.append(box)
+    lines = [sorted(line) for line in lines]
+    if len({len(line) for line in lines}) > 1:
+        raise ValueError("every row of --box banks needs the same number of banks")
+    for line in lines[1:]:
+        if any(not top[0] <= box[0] + box[2] / 2 < top[0] + top[2] for top, box in zip(lines[0], line)):
+            raise ValueError("the --box banks do not line up in rows and columns")
+    return lines
+
+
+def _edges(image, cell):
+    """Strength of upright and level edges. Unlike color, it survives thin-film shades."""
+    soft = cv2.GaussianBlur(image, (0, 0), max(0.6, 0.04 * cell)).astype(np.float32)
+    slopes = [np.sqrt((cv2.Sobel(soft, cv2.CV_32F, *way) ** 2).sum(axis=2)) for way in ((1, 0), (0, 1))]
+    return cv2.GaussianBlur(np.dstack(slopes), (0, 0), max(0.6, 0.08 * cell))
+
+
+def _mark_look(edges, z, xs, ys):
+    """How the edges of marks differ from those of blanks, as an N x N patch."""
+    pitch = [np.median(np.abs(np.diff(at, axis=axis))) for at, axis in ((xs, 1), (ys, 0))]
+    offsets = np.linspace(-0.5, 0.5, N)
+    px = (xs[:, None, :, None] + offsets * pitch[0]).repeat(N, axis=1)
+    py = (ys[:, None, :, None] + offsets[:, None, None] * pitch[1]).repeat(N, axis=3)
+    rows, cols = xs.shape
+    patches = _sample(edges, px.reshape(-1, cols * N), py.reshape(-1, cols * N))
+    patches = patches.reshape(rows, N, cols, N, -1).transpose(0, 2, 1, 3, 4)
+    look = patches[z > 0].mean(axis=0) - patches[z <= 0].mean(axis=0)
+    return look / (np.linalg.norm(look) + 1e-9)
+
+
+def _align_banks(looks, z):
+    """Give marks the same sign in every bank; the rarer kind over all banks is the mark.
+
+    A bank by itself takes its rarer kind for the mark, which is wrong where most bits
+    are set. Banks may be mirrored, so the look of a mark is compared in every flip.
+    Also returns how alike marks look in the two least alike banks, 1 being the same.
+    """
+    first = int(np.argmax([_quality(bank) for bank in z]))
+    likeness = [max(((looks[first] * np.flip(look, axes)).sum() for axes in ((), 0, 1, (0, 1))), key=abs)
+                for look in looks]
+    z = [-bank if alike < 0 else bank for alike, bank in zip(likeness, z)]
+    if np.mean([(bank > 0).mean() for bank in z]) > 0.5:
+        z = [-bank for bank in z]
+    return z, float(min(np.abs(likeness)))
+
+
+def _bank_shift(lead, other, reach):
+    """How far, in px, the edges of another bank lie from those of the leading one, as (x, y)."""
+    shift = []
+    for axis in (0, 1):
+        size = min(lead.shape[1 - axis], other.shape[1 - axis])
+        a, b = (edges.mean(axis=axis)[:size] for edges in (lead, other))
+        a, b = (line - cv2.blur(line, (1, 4 * reach + 1)) for line in (a, b))
+        a, b = a / (np.linalg.norm(a, axis=0) + 1e-9), b / (np.linalg.norm(b, axis=0) + 1e-9)
+        tries = np.arange(-min(reach, size // 4), min(reach, size // 4) + 1)
+        fit = [(a[max(0, -k):size - max(0, k)] * b[max(0, k):size + min(0, k)]).sum() for k in tries]
+        shift.append(int(tries[np.argmax(fit)]))
+    return shift
+
+
+def _read_pooled(crops, found, rows, cols, across):
+    """Read all banks on the grid of one of them and sort their cells together.
+
+    Banks repeat one design, so a bank that is hard to read gains from the others.
+    Returns the parts of read_bits per bank, or None.
+    """
+    quality = [_quality(bank[0]) for bank in found]
+    shape = (rows * (len(crops) // across), cols * across)
+
+    def join(parts):
+        """Even out each bank's own shade and contrast, then lay the banks side by side."""
+        parts = [part.reshape(rows, cols, N, N, -1) for part in parts]
+        parts = [(part - part.mean(axis=(0, 1))) / (part.std(axis=(0, 1)).mean(axis=(0, 1)) + 1e-3)
+                 for part in parts]
+        lines = [np.concatenate(parts[i:i + across], axis=1) for i in range(0, len(parts), across)]
+        return np.concatenate(lines).reshape(shape[0] * shape[1], N, N, -1)
+
+    best = None
+    for lead in np.argsort(quality)[::-1][:LEADS]:
+        _, xs, ys, _, missed = found[lead]
+        cell = min(np.median(np.diff(xs)), np.median(np.diff(ys)))
+        factor = min(1.0, MAX_CELL / cell)
+        small = [cv2.resize(crop, None, fx=factor, fy=factor, interpolation=cv2.INTER_AREA) for crop in crops]
+        edges = [_edges(crop, cell * factor) for crop in small]
+        shifts = [_bank_shift(edges[lead], other, int(0.6 * cell * factor)) for other in edges]
+        grids = [((xs + 0.5) * factor - 0.5 + dx, (ys + 0.5) * factor - 0.5 + dy) for dx, dy in shifts]
+        for stacks in (edges, [_features(crop, cell * factor) for crop in small]):
+            raw = join([_patches(stack, *grid, cell * factor) for stack, grid in zip(stacks, grids)])
+            result = _classify_lines(raw, shape)
+            if result and (best is None or _quality(result[1]) > best[0]):
+                best = (_quality(result[1]), raw, result, missed,
+                        [(xs + dx / factor, ys + dy / factor) for dx, dy in shifts])
+    if best is None:
+        return None
+    _, raw, (_, z, _, oddness), missed, grids = best
+    z = _check_halves(raw, z)
+    places = [np.s_[r:r + rows, c:c + cols] for r in range(0, shape[0], rows) for c in range(0, shape[1], cols)]
+    return [(z[place], *grid, oddness[place], missed) for place, grid in zip(places, grids)]
+
+
+def read_banks(image, boxes, rows, cols, column_gap=None, pairs=False):
+    """Read banks of rows x cols bits each and join them as they lie on the die.
+
+    Returns the same as read_bits, with a position per cell, then the quality of each
+    bank from top left to bottom right and how alike marks look in the banks.
+    """
+    grid = bank_grid(boxes)
+    flat = [box for line in grid for box in line]
+    crops = [image[y:y + h, x:x + w] for x, y, w, h in flat]
+    found = []
+    for i, crop in enumerate(crops):
+        try:
+            found.append(read_pairs(crop, rows, cols) if pairs else
+                         read_bits(crop, rows, cols, column_gap))
+        except ValueError as error:
+            raise ValueError(f"bank {i + 1}: {error}" if len(flat) > 1 else str(error)) from error
+
+    def align(found):
+        """Compare what marks look like; bits below a shared contact mirror the ones above it."""
+        looks, step = [], 2 if pairs else 1
+        for crop, (z, xs, ys, *_) in zip(crops, found):
+            xs, ys = (at[::step] for at in _grid(xs, ys))
+            looks.append(_mark_look(_edges(crop, np.median(np.diff(xs, axis=1))), z[::step], xs, ys))
+        return _align_banks(looks, [bank[0] for bank in found])
+
+    z, alike = [found[0][0]], 1.0
+    if len(flat) > 1:
+        z, alike = align(found)
+        # Banks whose marks look different were hardly all read right, so read them as one too.
+        pooled = None if alike >= SAME or pairs else _read_pooled(crops, found, rows, cols, len(grid[0]))
+        if pooled:
+            _, joint = align(pooled)
+            if joint > alike:
+                found, z, alike = pooled, [bank[0] for bank in pooled], joint
+    across, down = [], []
+    for (_, xs, ys, *_), (x, y, _, _) in zip(found, flat):
+        xs, ys = _grid(xs, ys)
+        across.append(xs + x)
+        down.append(ys + y)
+
+    def join(parts):
+        width = len(grid[0])
+        return np.block([parts[i:i + width] for i in range(0, len(parts), width)])
+
+    missed = [f"bank {i + 1}: {place}" if len(flat) > 1 else place
+              for i, bank in enumerate(found) for place in bank[4]]
+    return (join(z), join(across), join(down), join([bank[3] for bank in found]), missed,
+            [_quality(bank) for bank in z], alike)
+
+
 def _overlay(image, z, doubt, xs, ys):
     """Draw what was read: cyan = mark, black = blank, magenta = unsure."""
     xs, ys = _grid(xs, ys)
@@ -864,6 +1033,11 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
     if layout == "solve" and not known:
         raise ValueError("--layout solve needs --known")
     constraints = parse_known(known) if layout == "solve" else None
+    # One box or several; each holds rows x cols bits.
+    boxes = [box] if box is not None and np.ndim(box) == 1 else box
+    grid = bank_grid(boxes) if boxes else [[None]]
+    bank_rows, bank_cols = rows, cols
+    rows, cols = rows * len(grid), cols * len(grid[0])
     if layout in CHIP_LAYOUTS:
         CHIP_LAYOUTS[layout][0](np.zeros((rows, cols), bool))
     if layout in PAIR_LAYOUTS and not pairs:
@@ -874,13 +1048,14 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
     if image is None:
         raise ValueError(f"cannot read image: {image_path}")
     h, w = image.shape[:2]
-    x, y, bw, bh = box or (0, 0, w, h)
-    if min(x, y) < 0 or min(bw, bh) < 1 or x + bw > w or y + bh > h:
-        raise ValueError(f"--box must lie inside the {w} x {h} image")
-    crop = image[y:y + bh, x:x + bw]
-    z, xs, ys, oddness, missed = (read_pairs(crop, rows, cols) if pairs else
-                                  read_bits(crop, rows, cols, column_gap))
-    across, down = _grid(xs, ys)
+    boxes = [bank for line in grid for bank in line] if boxes else [(0, 0, w, h)]
+    for x, y, bw, bh in boxes:
+        if min(x, y) < 0 or min(bw, bh) < 1 or x + bw > w or y + bh > h:
+            raise ValueError(f"--box must lie inside the {w} x {h} image")
+    z, across, down, oddness, missed, bank_quality, alike = read_banks(
+        image, boxes, bank_rows, bank_cols, column_gap, pairs)
+    x, y = min(b[0] for b in boxes), min(b[1] for b in boxes)
+    bw, bh = max(b[0] + b[2] for b in boxes) - x, max(b[1] + b[3] for b in boxes) - y
     bits = (z > 0) ^ invert
     doubt = (np.abs(z) < UNSURE) | (oddness > ODD)
     unsure = np.argwhere(doubt)
@@ -912,22 +1087,25 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
         "\n".join("".join("01"[int(b)] for b in row) for row in bits) + "\n")
     (out_dir / "rom.bin").write_bytes(data.tobytes())
     (out_dir / "rom.v").write_text(verilog(words, width, note))
-    cv2.imwrite(str(out_dir / "rom_overlay.png"), _overlay(crop, z, doubt, xs, ys))
+    cv2.imwrite(str(out_dir / "rom_overlay.png"), _overlay(
+        image[y:y + bh, x:x + bw], z, doubt, across - x, down - y))
     blank = (z > 0).mean(axis=0) < BLANK
     report = {
         "image": str(image_path), "box_xywh": [x, y, bw, bh], "rows": rows, "cols": cols,
+        "banks": [len(grid), len(grid[0])], "boxes_xywh": [list(b) for b in boxes],
+        "bank_quality": [round(q, 2) for q in bank_quality], "banks_alike": round(alike, 2),
         "layout": layout, "pairs": pairs, "mark_reads_as": 0 if invert else 1,
         "share_of_marks": round(float((z > 0).mean()), 4),
         "marks_missed": missed,
         "quality": round(_quality(z), 2),
         "blank_columns": int(blank.sum()),
-        "blank_edge": bool(blank[0] or blank[-1]),
+        "blank_edge": bool(blank[::bank_cols].any() or blank[bank_cols - 1::bank_cols].any()),
         "uncertain_count": len(unsure),
         "uncertain": [{"row": int(r), "col": int(c), "read": int(bits[r, c]),
                        "confidence": round(abs(float(z[r, c])), 2),
                        "oddness": round(float(oddness[r, c]), 1)} for r, c in unsure],
-        "column_x": [round(float(v) + x, 1) for v in across.mean(axis=0)],
-        "row_y": [round(float(v) + y, 1) for v in down.mean(axis=1)],
+        "column_x": [round(float(v), 1) for v in across.mean(axis=0)],
+        "row_y": [round(float(v), 1) for v in down.mean(axis=1)],
     }
     if layout == "solve":
         report.update({
@@ -943,10 +1121,11 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
 def main():
     p = argparse.ArgumentParser(description="Read mask ROM bits from a die photo")
     p.add_argument("image", type=Path)
-    p.add_argument("--rows", type=int, required=True, help="rows of bits in the array")
+    p.add_argument("--rows", type=int, required=True, help="rows of bits in the array, or in each bank")
     p.add_argument("--cols", type=int, required=True, help="columns of bits, without ground lines")
-    p.add_argument("--box", type=int, nargs=4, metavar=("X", "Y", "W", "H"),
-                   help="the array in source px, cut to within a cell (default: whole image)")
+    p.add_argument("--box", type=int, nargs=4, metavar=("X", "Y", "W", "H"), action="append",
+                   help="the array in source px, cut to within a cell (default: whole image); give one "
+                        "--box per bank if the array is split, and the banks are joined as they lie")
     p.add_argument("--column-gap", type=int, nargs=2, metavar=("EVERY", "FIRST"),
                    help="where ground lines sit, if known: an extra gap every EVERY columns, the "
                         "first after FIRST (16 8 on the TMS1000; default: found from the photo)")
@@ -968,16 +1147,21 @@ def main():
                                 args.invert, args.layout, args.column_gap, args.known, args.pairs)
     except ValueError as error:
         p.error(str(error))
-    total = args.rows * args.cols
+    total = report["rows"] * report["cols"]
     print(f"read {total} bits, {report['uncertain_count']} uncertain; "
           f"check {args.out / 'rom_overlay.png'}")
     if report["marks_missed"]:
         print(f"warning: the grid leaves out marks ({', '.join(report['marks_missed'])}); "
               "check --rows, --cols and --box")
+    poor = [str(i + 1) for i, quality in enumerate(report["bank_quality"]) if quality < POOR]
+    if len(report["bank_quality"]) > 1 and poor:
+        print(f"warning: bank {', '.join(poor)} (from top left) does not split cleanly")
+    if report["banks_alike"] < ALIKE:
+        print("warning: marks do not look alike in all banks, so some may be misread or inverted")
     if report["quality"] < POOR:
         print("warning: the cells do not split cleanly in every row and column, so the bits may show "
               "the wiring and not the marks")
-    if report["blank_columns"] > 0.1 * args.cols and not (args.column_gap or args.pairs):
+    if report["blank_columns"] > 0.1 * report["cols"] and not (args.column_gap or args.pairs):
         print("warning: many columns are nearly blank, so the ground lines may be misplaced and "
               "whole columns shifted; set --column-gap if you know the layout")
     elif report["blank_edge"] and not (args.column_gap or args.pairs):
