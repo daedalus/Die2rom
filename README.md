@@ -67,6 +67,8 @@ You supply the box around the array, cut to within about a cell, and the number 
 of bits. Ground lines between the bits are not counted. The reader places the grid, sorts the cells
 into marked and blank without any examples, and lists the cells it is unsure of. Lines may sit in
 pairs or have wide gaps between groups, and alternate rows or columns may look different.
+Where the first read is not clear, it is repeated with local contrast (each pixel against its
+surroundings), which helps when marks fade across the photo. It cannot show bits hidden by dirt or metal.
 
 - `rom.v`: synchronous Verilog ROM; `rom.bin`: the same contents as bytes
 - `rom_bits.txt`: the bits as they lie on the die, 1 for a mark
@@ -88,7 +90,8 @@ The TMS1000 order is Sean Riddle's published bit map. The others were worked out
 [MAME](https://www.mamedev.org/)'s checksums. The MYK-82 order is
 [Travis Goodspeed's](https://github.com/travisgoodspeed/myk82rom). In `rom.bin` a 9 bit word takes two
 bytes and a 32 bit word four, high byte first. `--invert` reads a mark as 0. `--column-gap EVERY FIRST`
-says where ground lines sit, if you know (`16 8` on the TMS1000).
+says where ground lines sit, if you know (`16 8` on the TMS1000; `--layout tms1000` sets it by itself where
+many columns are blank).
 
 On some chips every contact serves two bits, one above it and one below. Add `--pairs` for those:
 
@@ -169,12 +172,14 @@ Another 57 reads of TI chips, two of them of one Battleship die, now have the SH
   many errors are not counted here. At least 14 more did not match any dump.
 - Two photos of the same die are not a check: both Battleship reads had the same 8 wrong bits.
 
-Two ways the grid went wrong on these photos:
+Three ways the grid went wrong on these photos:
 
 - Monkey See uses only half its columns. The grid slipped and moved about a quarter of the bits
-  until `--column-gap 16 8` was given.
+  until `--column-gap 16 8` was given; `--layout tms1000` now does so.
 - Seven photos had about two extra columns of margin on the left. Every one was misread until the
   margin was cut off with `--box`; six gave a warning, and EVA-11 was silently one column off.
+- MP2139 has one more row past the bottom. The grid took it in and left out the row next to the strap
+  in the middle, so half the rows were one off. A row left out beside a strap is now put back.
 
 The tool now warns about both. A useful check on a TMS1000 or TMS1100 ROM is its code: a load page
 instruction (`0x10` to `0x1F`) is nearly always followed, in program counter order, by a branch or
@@ -188,6 +193,20 @@ The orders of the TMS1500, TP0320 and TP0456 are not known either, so only their
 Rows that are nearly all full and all empty in turn look like wiring and can be misread.
 The uncertain list misses more errors when a photo is badly damaged or the grid is wrong. A photo
 cannot show the contents of an EPROM or flash memory, which hold charge, not shapes.
+
+## Ledger of processed photos
+
+A ledger is a CSV file that lists photos by SHA-1, so none is processed twice, whatever its file name:
+
+```bash
+python -m die2rom.ledger ledger.csv photos/*.jpg                       # new or known?
+python -m die2rom.ledger ledger.csv a.jpg --add unreadable --note "metal hides the bits"
+python -m die2rom.rom a.jpg --rows 64 --cols 128 --ledger ledger.csv   # stops if known, else adds it
+python crawl.py zeptobars --ledger ledger.csv                          # does not keep known photos
+```
+
+`rom.py --again` reads a known photo anyway. The columns are `sha1`, `result` (`read` or `unreadable`), `rom`,
+`photo` (its address) and `note`. A copy that was resized or saved again has another hash and counts as new.
 
 ## Collect die photos
 

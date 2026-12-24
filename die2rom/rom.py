@@ -10,8 +10,12 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from die2rom import ledger
+
 N = 9                  # samples per patch side
 PATTERNS = 30          # leading appearance patterns used to tell cells apart
+FLAT = 4.0             # grey levels added to the local spread, so that film grain does not count
+STRONGEST = 3.0        # local contrast is cut off at this many spreads
 UNSURE = 0.4           # |confidence| below this is reported; clean cells sit near 1
 ODD = 4.0              # a cell this many times less typical than the median is suspect
 DRIFT = 0.35           # cells may drift this far, in cells, from an even grid
@@ -23,10 +27,14 @@ TWINS = np.arange(-7, 8) * 0.05  # how far every second line may sit from midway
 TWIN_COST = 0.05       # what such pairs have to earn, in standard deviations of the profile
 CLEAN = 0.4            # spread below which lines read apart are believed
 POOR = 0.3             # quality below which a read is doubtful as a whole
+CLEAR = 0.7            # quality from which a photo is not searched again with local contrast
+LOCAL_GAIN = 0.05      # how much better local contrast has to make it
 GOOD = 0.5             # quality from which alternate lines need not be read apart
 APART_GAIN = 0.1       # how much better reading them apart has to be
 HALF_LIMIT = 0.01      # a half that reads more of all cells differently proves nothing
 HALF_SURE = 0.1        # confidence left to a cell that one of its halves contradicts
+HIDES = 2.5            # a gap of this many pitches has room for a strap and a line
+LINE_COST = 0.05       # quality that a line moved into such a gap may cost
 WIDE = 1.4             # a gap of this many pitches could hide a line
 SIDE_MISSED = 0.2      # what marks just past a side take off a grid's quality
 GAP_MISSED = 0.1       # the same for marks in a gap, where a strap may have contacts of its own
@@ -42,6 +50,7 @@ BAND = 24              # rows of contacts used to place the columns
 DRIFT_BLOCK = (6, 8)   # rows and columns of contacts that drift together, as in a stitched photo
 PAIR_DRIFT = 0.45      # how far a block may move from its neighbours, in pitches
 BLANK = 0.05            # a column with a smaller share of marks counts as nearly blank
+MANY_BLANK = 0.1       # share of such columns from which ground lines are hard to place
 ALIKE = 0.6             # marks of two banks that look less alike than this were not both read right
 SAME = 0.9             # banks at least this alike need not be read together
 LEADS = 3              # best banks whose grid is tried on all others
@@ -62,6 +71,9 @@ _TMS_ROWS = [3, 4, 11, 12, 19, 20, 27, 28, 35, 36, 43, 44, 51, 52, 59, 60,
 _TMS1700_ENTRY = [(pc >> 3 & 1) * 32 + (pc >> 4 & 1) * 16 + (pc & 7) for pc in range(32)]
 # TMS0980 family: the row is the exclusive or of these, one per set counter bit.
 _TMS0980_ROW_BITS = (3, 4, 8, 16, 32, 64, 1)
+
+
+LAYOUT_GAPS = {"tms1000": (16, 8)}   # where the ground lines sit, as in --column-gap
 
 
 def _need(name, fits, size):
@@ -342,6 +354,20 @@ def _patches(stack, xs, ys, cell):
     return out.transpose(0, 2, 1, 3, 4).reshape(len(ys) * len(xs), N, N, -1)
 
 
+def _local_contrast(image, cell):
+    """How far each pixel is from its surroundings, in units of their own spread.
+
+    Faint marks count as much as strong ones. This is the comparison Sauvola's
+    threshold makes, without cutting it down to black and white.
+    """
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    window = (int(cell) | 1,) * 2
+    mean = cv2.blur(gray, window)
+    spread = np.sqrt(np.maximum(cv2.blur(gray ** 2, window) - mean ** 2, 0))
+    contrast = np.clip((gray - mean) / (spread + FLAT), -STRONGEST, STRONGEST)
+    return cv2.GaussianBlur(contrast, (0, 0), max(0.6, 0.08 * cell))
+
+
 def _features(image, cell):
     """Return image channels with shading removed; the last is a signed contrast."""
     h, w = image.shape[:2]
@@ -559,26 +585,37 @@ def _missed(score, stack, xs, ys, cell, share):
     return found
 
 
-def read_bits(image, rows, cols, column_gap=None):
-    """Read a rows x cols array filling the image.
+def _close_gap(stack, best, cell):
+    """Move the grid by one line where a real one was left in a wide gap beside a strap.
 
-    Returns (confidence, column x, row y, oddness, missed); confidence > 0 means a
-    mark, and missed lists places where the grid leaves marks out.
-    Several ways of finding the grid are tried. The one kept separates the cells
-    most cleanly while every column varies.
+    The gap must have room for two lines: a strap has few marks of its own, so one as full
+    as the others, one pitch from its neighbor, belongs to the array. An extra line past the
+    far side took its place.
     """
-    if min(rows, cols) < 4:
-        raise ValueError("at least 4 rows and 4 columns are needed")
-    if column_gap and not 1 <= column_gap[1] <= column_gap[0]:
-        raise ValueError("--column-gap needs 1 <= FIRST <= EVERY")
-    h, w = image.shape[:2]
-    cell = min(w / cols, h / rows)
-    if cell > MAX_CELL:
-        factor = MAX_CELL / cell
-        small = cv2.resize(image, None, fx=factor, fy=factor, interpolation=cv2.INTER_AREA)
-        z, xs, ys, odd, missed = read_bits(small, rows, cols, column_gap)
-        return z, (xs + 0.5) / factor - 0.5, (ys + 0.5) / factor - 0.5, odd, missed
-    stack = _features(image, cell)
+    quality, z, xs, ys, oddness, missed = best
+    for axis, lines, name in ((1, xs, "a column gap"), (0, ys, "a row gap")):
+        gaps = np.diff(lines)
+        pitch = np.median(gaps)
+        wide = np.nonzero(gaps > HIDES * pitch)[0]
+        if name not in missed or len(wide) != 1:
+            continue
+        i = wide[0] + 1
+        for moved in (np.r_[lines[:i], lines[i] - pitch, lines[i:-1]],
+                      np.r_[lines[1:i], lines[i - 1] + pitch, lines[i:]]):
+            new_xs, new_ys = (moved, ys) if axis else (xs, moved)
+            found = _classify_lines(_patches(stack, new_xs, new_ys, cell), z.shape)
+            if found is None or _quality(found[1]) < _quality(z) - LINE_COST:
+                continue
+            # A strap full of contacts looks the same, so still report marks left out past a side.
+            left = _missed(found[2], stack, new_xs, new_ys, cell, (found[1] > 0).mean())
+            if name not in left:
+                return quality, found[1], new_xs, new_ys, found[3], left
+    return best
+
+
+def _find_grid(stack, rows, cols, cell, column_gap=None):
+    """Return (quality, confidence, column x, row y, oddness, missed) of the best grid, or None."""
+    h, w = stack.shape[:2]
     contrast, odd = stack[..., -1], stack[..., -2]
 
     def distinct(profiles, n, gap=None):
@@ -620,9 +657,41 @@ def read_bits(image, rows, cols, column_gap=None):
                 best = (quality, z, xs, ys, oddness, missed)
             if moved < 0.15 * cell:
                 break
+    return best
+
+
+def read_bits(image, rows, cols, column_gap=None):
+    """Read a rows x cols array filling the image.
+
+    Returns (confidence, column x, row y, oddness, missed); confidence > 0 means a
+    mark, and missed lists places where the grid leaves marks out.
+    Several ways of finding the grid are tried. The one kept separates the cells
+    most cleanly while every column varies.
+    """
+    if min(rows, cols) < 4:
+        raise ValueError("at least 4 rows and 4 columns are needed")
+    if column_gap and not 1 <= column_gap[1] <= column_gap[0]:
+        raise ValueError("--column-gap needs 1 <= FIRST <= EVERY")
+    h, w = image.shape[:2]
+    cell = min(w / cols, h / rows)
+    if cell > MAX_CELL:
+        factor = MAX_CELL / cell
+        small = cv2.resize(image, None, fx=factor, fy=factor, interpolation=cv2.INTER_AREA)
+        z, xs, ys, odd, missed = read_bits(small, rows, cols, column_gap)
+        return z, (xs + 0.5) / factor - 0.5, (ys + 0.5) / factor - 0.5, odd, missed
+    stack = _features(image, cell)
+    best = _find_grid(stack, rows, cols, cell, column_gap)
+
+    # Local contrast brings out marks that fade, but can also make a grid half a cell off
+    # look clean, so it has to be clearly better.
+    if best is None or best[0] < CLEAR:
+        sharper = np.dstack([_local_contrast(image, cell), stack])
+        found = _find_grid(sharper, rows, cols, cell, column_gap)
+        if found and (best is None or found[0] > best[0] + LOCAL_GAIN):
+            best, stack = found, sharper
     if best is None:
         raise ValueError("the cells do not fall into two kinds; is the box right?")
-    _, z, xs, ys, oddness, missed = best
+    _, z, xs, ys, oddness, missed = _close_gap(stack, best, cell)
     return _check_halves(_patches(stack, xs, ys, cell), z), xs, ys, oddness, missed
 
 
@@ -1054,6 +1123,13 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
             raise ValueError(f"--box must lie inside the {w} x {h} image")
     z, across, down, oddness, missed, bank_quality, alike = read_banks(
         image, boxes, bank_rows, bank_cols, column_gap, pairs)
+    # Blank columns do not show where the ground lines are, but the layout may tell.
+    blank = (z > 0).mean(axis=0) < BLANK
+    if blank.mean() > MANY_BLANK and not column_gap and len(boxes) == 1 and layout in LAYOUT_GAPS:
+        column_gap = LAYOUT_GAPS[layout]
+        z, across, down, oddness, missed, bank_quality, alike = read_banks(
+            image, boxes, bank_rows, bank_cols, column_gap)
+        blank = (z > 0).mean(axis=0) < BLANK
     x, y = min(b[0] for b in boxes), min(b[1] for b in boxes)
     bw, bh = max(b[0] + b[2] for b in boxes) - x, max(b[1] + b[3] for b in boxes) - y
     bits = (z > 0) ^ invert
@@ -1089,12 +1165,12 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
     (out_dir / "rom.v").write_text(verilog(words, width, note))
     cv2.imwrite(str(out_dir / "rom_overlay.png"), _overlay(
         image[y:y + bh, x:x + bw], z, doubt, across - x, down - y))
-    blank = (z > 0).mean(axis=0) < BLANK
     report = {
         "image": str(image_path), "box_xywh": [x, y, bw, bh], "rows": rows, "cols": cols,
         "banks": [len(grid), len(grid[0])], "boxes_xywh": [list(b) for b in boxes],
         "bank_quality": [round(q, 2) for q in bank_quality], "banks_alike": round(alike, 2),
-        "layout": layout, "pairs": pairs, "mark_reads_as": 0 if invert else 1,
+        "layout": layout, "pairs": pairs, "column_gap": list(column_gap) if column_gap else None,
+        "mark_reads_as": 0 if invert else 1,
         "share_of_marks": round(float((z > 0).mean()), 4),
         "marks_missed": missed,
         "quality": round(_quality(z), 2),
@@ -1141,12 +1217,21 @@ def main():
     p.add_argument("--known", metavar="WORDS",
                    help="known bytes for --layout solve, comma separated: VALUE, ADDR:VALUE or "
                         "ADDR:VALUE:MASK (e.g. 0x31,0x10:0x80:0x80)")
+    p.add_argument("--ledger", type=Path, metavar="FILE",
+                   help="list of photos already processed (CSV): stop if this one is in it, else add it")
+    p.add_argument("--again", action="store_true", help="read the photo even if --ledger lists it")
     args = p.parse_args()
     try:
+        # Known photos are told by hash, before the slow read.
+        past = ledger.lookup(args.ledger, args.image) if args.ledger and args.image.is_file() else []
+        if past and not args.again:
+            p.error(f"already processed ({ledger.describe(past)}); --again reads it anyway")
         _, _, report = read_rom(args.image, args.out, args.rows, args.cols, args.box,
                                 args.invert, args.layout, args.column_gap, args.known, args.pairs)
     except ValueError as error:
         p.error(str(error))
+    if args.ledger:
+        ledger.add(args.ledger, args.image, "read", rom=f"{args.out.resolve().name}/rom.bin")
     total = report["rows"] * report["cols"]
     print(f"read {total} bits, {report['uncertain_count']} uncertain; "
           f"check {args.out / 'rom_overlay.png'}")
@@ -1161,10 +1246,10 @@ def main():
     if report["quality"] < POOR:
         print("warning: the cells do not split cleanly in every row and column, so the bits may show "
               "the wiring and not the marks")
-    if report["blank_columns"] > 0.1 * report["cols"] and not (args.column_gap or args.pairs):
+    if report["blank_columns"] > MANY_BLANK * report["cols"] and not (report["column_gap"] or args.pairs):
         print("warning: many columns are nearly blank, so the ground lines may be misplaced and "
               "whole columns shifted; set --column-gap if you know the layout")
-    elif report["blank_edge"] and not (args.column_gap or args.pairs):
+    elif report["blank_edge"] and not (report["column_gap"] or args.pairs):
         print("warning: the first or last column is nearly blank, so the grid may start one column "
               "off; trim margins with --box")
     if args.layout == "solve":
