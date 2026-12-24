@@ -88,7 +88,8 @@ _TMS1700_ENTRY = [(pc >> 3 & 1) * 32 + (pc >> 4 & 1) * 16 + (pc & 7) for pc in r
 _TMS0980_ROW_BITS = (3, 4, 8, 16, 32, 64, 1)
 
 
-LAYOUT_GAPS = {"tms1000": (16, 8)}   # where the ground lines sit, as in --column-gap
+# Where the ground lines sit, as in --column-gap.
+LAYOUT_GAPS = {"tms1000": (16, 8), "tms1000c": (16, 8)}
 
 
 def _need(name, fits, size):
@@ -115,6 +116,15 @@ def tms1000_bytes(bits):
     chapter, page, pc = address >> 10, (address >> 6) & 15, address & 63
     row = chapter * 64 + np.array(_TMS_ROWS)[pc]
     return _gather(bits, row, _page_column(page), 8, 16).astype(np.uint8)
+
+
+def tms1000c_bytes(bits):
+    """Reorder a TMS1000C (CMOS, 64 x 128) array into bytes."""
+    _need("tms1000c", bits.shape == (64, 128), "64 rows and 128 columns")
+    address = np.arange(1024)
+    page, pc = address >> 6, address & 63
+    # Rows and pages run straight; the high bit is leftmost.
+    return _gather(bits, pc, 7 * 16 + page, 8, -16).astype(np.uint8)
 
 
 def tms1400_bytes(bits):
@@ -161,9 +171,9 @@ def myk82_words(bits):
 
 
 # Known chip orders: how to reorder the bits, and the word width.
-CHIP_LAYOUTS = {"tms1000": (tms1000_bytes, 8), "tms1400": (tms1400_bytes, 8),
-                "tms1700": (tms1700_bytes, 8), "tms0980": (tms0980_words, 9),
-                "myk82": (myk82_words, 32)}
+CHIP_LAYOUTS = {"tms1000": (tms1000_bytes, 8), "tms1000c": (tms1000c_bytes, 8),
+                "tms1400": (tms1400_bytes, 8), "tms1700": (tms1700_bytes, 8),
+                "tms0980": (tms0980_words, 9), "myk82": (myk82_words, 32)}
 PAIR_LAYOUTS = ("myk82",)  # chips whose contacts each serve two bits
 
 
@@ -1328,9 +1338,10 @@ def main():
     p.add_argument("--out", type=Path, default=Path("die2rom_out"))
     p.add_argument("--invert", action="store_true", help="read a mark as 0 instead of 1")
     p.add_argument("--layout", choices=["raw", *CHIP_LAYOUTS, "solve"], default="raw",
-                   help="raw: one word per physical row; tms1000 (also TMS1100), tms1400 (also "
-                        "TMS1470, TMS1670), tms1700, tms0980 (also TMS1980, TMS0270; 9 bit), "
-                        "myk82 (with --pairs): address order; solve: find the byte order from --known")
+                   help="raw: one word per physical row; tms1000 (also TMS1100), tms1000c, "
+                        "tms1400 (also TMS1470, TMS1670), tms1700, tms0980 (also TMS1980, "
+                        "TMS0270; 9 bit), myk82 (with --pairs): address order; "
+                        "solve: find the byte order from --known")
     p.add_argument("--pairs", action="store_true",
                    help="each contact serves the bit above it and the bit below it (MYK-82); "
                         "count guard columns in --cols")
