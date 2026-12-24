@@ -6,8 +6,8 @@ import cv2
 import numpy as np
 import pytest
 
-from die2rom.rom import (ALIKE, CHIP_LAYOUTS, LOCAL_GAIN, N, ODD, PAIR_LAYOUTS, POOR, UNSURE, _check_halves,
-                         _features, _find_grid, _local_contrast, myk82_words, parse_known,
+from die2rom.rom import (ALIKE, CHIP_LAYOUTS, LOCAL_GAIN, N, ODD, PAIR_LAYOUTS, POOR, RELEARN_LIMIT, UNSURE,
+                         _check_halves, _features, _find_grid, _local_contrast, _relearn, myk82_words, parse_known,
                          read_bits, read_pairs, read_rom, solve_layout, tms0980_words, tms1000_bytes, tms1400_bytes,
                          tms1700_bytes, verilog)
 
@@ -74,18 +74,19 @@ def test_damaged_cells_are_reported():
     assert doubt[wrong].mean() > 0.8 and doubt[clean].mean() < 0.02
 
 
-def test_flags_cells_half_under_dirt():
-    bits = _bits(32, 64, seed=14)
-    xs, ys = 8 + np.arange(64) * 12, 8 + np.arange(32) * 14
+@pytest.mark.parametrize("rows, cols", [(32, 64), (64, 128)])
+def test_flags_cells_half_under_dirt(rows, cols):
+    bits = _bits(rows, cols, seed=14)
+    xs, ys = 8 + np.arange(cols) * 12, 8 + np.arange(rows) * 14
     clean = _uneven_photo(bits, xs, ys)
     photo = clean.copy()
     dirty = np.zeros_like(bits)
-    for r, c in [(r, c) for r in range(3, 30, 6) for c in range(3, 60, 8)]:
+    for r, c in [(r, c) for r in range(3, rows - 2, 6) for c in range(3, cols - 4, 8)]:
         dirty[r, c] = True
         cv2.ellipse(photo, (int(xs[c]) - 4, int(ys[r])), (4, 6), 0, 0, 360, (15, 25, 30), -1)
     doubts = []
     for image in (photo, clean):
-        z, _, _, oddness, _ = read_bits(image, 32, 64)
+        z, _, _, oddness, _ = read_bits(image, rows, cols)
         doubts.append((np.abs(z) < UNSURE) | (oddness > ODD))
         assert ((z > 0) == bits)[~dirty].all()
     assert doubts[0][dirty].mean() > 0.9 and doubts[0][~dirty].mean() < 0.02
@@ -737,3 +738,50 @@ def test_layout_gap_is_not_used_where_marks_show_it(tmp_path):
     cv2.imwrite(str(tmp_path / "rom.png"), _photo(bits, group=32))
     read, _, report = read_rom(tmp_path / "rom.png", tmp_path / "out", 64, 128, layout="tms1000")
     assert (read == bits).all() and report["column_gap"] is None
+
+
+def _marked_patches(shape=(64, 128), seed=1):
+    """Noisy patches in which marks are brighter in the middle."""
+    rng = np.random.default_rng(seed)
+    bits = _bits(*shape, seed=seed)
+    raw = rng.normal(0, 0.5, (bits.size, N, N, 1))
+    raw[bits.ravel(), 2:7, 2:7] += 2
+    return bits, raw
+
+
+def test_relearning_fixes_unsure_cells():
+    bits, raw = _marked_patches()
+    first = np.where(bits, 1.0, -1.0)
+    slips = np.random.default_rng(2).random(bits.shape) < 0.008
+    first[slips] *= -0.2
+    z = _relearn(raw, first)
+    assert slips.sum() >= 15 and ((z > 0) != bits).sum() <= 2
+    # A cell that changed sides stays marked as uncertain.
+    assert (np.abs(z[(z > 0) != (first > 0)]) < UNSURE).all()
+
+
+def test_relearning_does_not_invent_marks():
+    # Patches of pure noise say nothing about the first read, which has to stand.
+    raw = np.random.default_rng(3).normal(0, 1, (64 * 128, N, N, 1))
+    first = np.where(_bits(64, 128, seed=4), 1.0, -1.0)
+    assert (_relearn(raw, first) == first).all()
+
+
+def test_relearning_never_hides_doubt():
+    # Dirt that looks like a clear mark: whatever is read there, the doubt has to stay.
+    bits, raw = _marked_patches(seed=5)
+    first = np.where(bits, 1.0, -1.0)
+    dirty = np.zeros(bits.shape, bool)
+    dirty[10:12, 20:26] = True
+    raw[dirty.ravel(), 2:7, 2:7] = 2
+    first[dirty] = 0.1
+    z = _relearn(raw, first)
+    assert (np.abs(z[dirty]) < UNSURE).all()
+    changed = ((z > 0) != (first > 0)).mean()
+    assert changed <= RELEARN_LIMIT
+
+
+def test_relearning_leaves_small_arrays_alone():
+    bits, raw = _marked_patches((32, 64))
+    first = np.where(bits, 0.9, -0.8)
+    assert (_relearn(raw, first) == first).all()

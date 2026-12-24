@@ -69,6 +69,9 @@ into marked and blank without any examples, and lists the cells it is unsure of.
 pairs or have wide gaps between groups, and alternate rows or columns may look different.
 Where the first read is not clear, it is repeated with local contrast (each pixel against its
 surroundings), which helps when marks fade across the photo. It cannot show bits hidden by dirt or metal.
+Arrays of 8192 cells or more are then sorted a second time, taught by the cells of the first pass. On 34
+photos with known contents this cut the wrong bits from 196 to 135, and those not marked as uncertain from
+33 to 13. A few photos got up to 4 bits worse.
 
 - `rom.v`: synchronous Verilog ROM; `rom.bin`: the same contents as bytes
 - `rom_bits.txt`: the bits as they lie on the die, 1 for a mark

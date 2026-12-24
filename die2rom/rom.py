@@ -33,6 +33,16 @@ GOOD = 0.5             # quality from which alternate lines need not be read apa
 APART_GAIN = 0.1       # how much better reading them apart has to be
 HALF_LIMIT = 0.01      # a half that reads more of all cells differently proves nothing
 HALF_SURE = 0.1        # confidence left to a cell that one of its halves contradicts
+RELEARN_CELLS = 8192   # smaller arrays are too few examples; dirt then spoils clean cells
+RELEARN_AXES = 60      # leading appearance patterns the second pass looks at
+RELEARN_WAVES = 600    # random cosines that let it bend the line between marks and blanks
+RELEARN_BEND = 0.7     # how sharply they bend it
+RELEARN_LINEAR = 5     # weight of the plain patterns beside the cosines
+RELEARN_DAMP = 20      # keeps single odd cells from steering it
+RELEARN_FOLDS = 3      # a cell is judged only by what the other parts taught
+RELEARN_ROUNDS = 3     # passes, each taught by the one before
+RELEARN_SKIP = 0.02    # share of the least certain cells that teach nothing
+RELEARN_LIMIT = 0.01   # a second pass that changes more of all cells is not believed
 HIDES = 2.5            # a gap of this many pitches has room for a strap and a line
 LINE_COST = 0.05       # quality that a line moved into such a gap may cost
 WIDE = 1.4             # a gap of this many pitches could hide a line
@@ -541,6 +551,49 @@ def _check_halves(raw, z):
     return np.where(agree < 0, sign * np.minimum(np.abs(z), HALF_SURE), z)
 
 
+def _relearn(raw, z):
+    """Sort the cells once more, taught by the first read; return the new confidence.
+
+    The first read draws a straight line between marks and blanks. This one may bend, so
+    it copes better with uneven light and dirt. It takes the place of the network trained on
+    hand-sorted cells in dbalsom/x86_microcode, but needs no examples. A cell keeps the
+    lower of both confidences, and one that changes sides is left uncertain.
+    """
+    if z.size < RELEARN_CELLS:
+        return z
+    x = raw.reshape(len(raw), -1)
+    x = (x - x.mean(axis=0)) / (x.std(axis=0) + 1e-3)
+    _, axes = np.linalg.eigh(np.cov(x.T))
+    x = x @ axes[:, -RELEARN_AXES:]
+    x /= np.sqrt((x ** 2).sum(axis=1).mean())
+
+    # Seeded, so that the same photo always gives the same bits.
+    rng = np.random.default_rng(0)
+    waves = x @ rng.normal(0, RELEARN_BEND, (x.shape[1], RELEARN_WAVES))
+    x = np.column_stack([np.cos(waves + rng.uniform(0, 2 * np.pi, RELEARN_WAVES)),
+                         RELEARN_LINEAR * x, np.ones(len(x))])
+    fold = rng.integers(0, RELEARN_FOLDS, len(x))
+    damp = RELEARN_DAMP * np.eye(x.shape[1])
+
+    found = z.ravel()
+    for _ in range(RELEARN_ROUNDS):
+        sure = np.abs(found) >= np.quantile(np.abs(found), RELEARN_SKIP)
+        judged = np.empty(len(x))
+        for k in range(RELEARN_FOLDS):
+            taught = (fold != k) & sure
+            cells = x[taught]
+            weights = np.linalg.solve(cells.T @ cells + damp, cells.T @ np.sign(found[taught]))
+            judged[fold == k] = x[fold == k] @ weights
+        found = judged
+
+    found = found.reshape(z.shape)
+    changed = (found > 0) != (z > 0)
+    if changed.mean() > RELEARN_LIMIT:
+        return z
+    sure = np.minimum(np.abs(found), np.abs(z))
+    return np.where(found > 0, 1, -1) * np.where(changed, np.minimum(sure, HALF_SURE), sure)
+
+
 def _refit(score, stack, xs, ys, cell, axis, gap=None):
     """Refit one axis to where cells are clear-cut and vary; empty strips never vary."""
     along = stack.shape[axis]
@@ -692,7 +745,8 @@ def read_bits(image, rows, cols, column_gap=None):
     if best is None:
         raise ValueError("the cells do not fall into two kinds; is the box right?")
     _, z, xs, ys, oddness, missed = _close_gap(stack, best, cell)
-    return _check_halves(_patches(stack, xs, ys, cell), z), xs, ys, oddness, missed
+    raw = _patches(stack, xs, ys, cell)
+    return _check_halves(raw, _relearn(raw, z)), xs, ys, oddness, missed
 
 
 def _slope(response, limit=MAX_SLOPE):
