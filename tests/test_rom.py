@@ -8,8 +8,8 @@ import pytest
 
 from die2rom.rom import (ALIKE, CHIP_LAYOUTS, LOCAL_GAIN, N, ODD, PAIR_LAYOUTS, POOR, RELEARN_LIMIT, UNSURE,
                          _check_halves, _features, _find_grid, _local_contrast, _outvote_dirt, _relearn, myk82_words,
-                         parse_known, read_bits, read_pairs, read_rom, solve_layout, tms0980_words, tms1000_bytes, tms1400_bytes,
-                         tms1700_bytes, verilog)
+                         parse_known, read_bits, read_pairs, read_rom, solve_layout, tms0980_words, tms1000_bytes, tms1000c_bytes,
+                         tms1400_bytes, tms1700_bytes, verilog)
 
 
 def _bits(rows, cols, seed=0, share=0.4):
@@ -215,6 +215,29 @@ def test_tms1000_layout():
         tms1000_bytes(np.zeros((32, 64), bool))
 
 
+def test_tms1000c_layout():
+    # Positions from a read that matches MAME's SHA-1, XL 25.
+    bits = np.zeros((64, 128), bool)
+    bits[0, 0] = bits[1, 127] = bits[63, 16 + 9] = True
+    data = tms1000c_bytes(bits)
+    assert len(data) == 1024 and np.count_nonzero(data) == 3
+    assert data[0] == 0x80 and data[15 * 64 + 1] == 1 and data[9 * 64 + 63] == 0x40
+
+
+def test_tms1000c_is_not_the_tms1000_order():
+    # Falsification: the arrays have one shape, so only the order tells the two chips apart.
+    bits = _bits(64, 128, seed=12)
+    assert not np.array_equal(tms1000c_bytes(bits), tms1000_bytes(bits))
+    for turned in (bits[::-1], bits[:, ::-1], ~bits):
+        assert not np.array_equal(tms1000c_bytes(bits), tms1000c_bytes(turned))
+
+
+def test_tms1000c_rejects_a_tms1100():
+    # Adversarial: two TMS1000C arrays stacked look like a TMS1100, which tms1000 takes.
+    with pytest.raises(ValueError, match="tms1000c"):
+        tms1000c_bytes(np.zeros((128, 128), bool))
+
+
 def test_tms1400_layout():
     # Positions from reads that match MAME's SHA-1, such as Dark Tower.
     bits = np.zeros((128, 256), bool)
@@ -251,8 +274,8 @@ def test_myk82_layout():
     assert words[0] == 1 and words[31] == 1 and words[255 * 16] == 1 << 31
 
 
-SHAPES = {"tms1000": (64, 128), "tms1400": (128, 256), "tms1700": (32, 128),
-          "tms0980": (128, 144), "myk82": (256, 544)}
+SHAPES = {"tms1000": (64, 128), "tms1000c": (64, 128), "tms1400": (128, 256),
+          "tms1700": (32, 128), "tms0980": (128, 144), "myk82": (256, 544)}
 
 
 @pytest.mark.parametrize("name", CHIP_LAYOUTS)
@@ -712,14 +735,15 @@ def test_regression_row_hidden_beside_strap(gap_row):
     assert ((z > 0) == bits).all()
 
 
-def test_regression_layout_sets_the_column_gap(tmp_path):
+@pytest.mark.parametrize("layout", ["tms1000", "tms1000c"])
+def test_regression_layout_sets_the_column_gap(tmp_path, layout):
     # Monkey See: half the columns are blank, so the marks do not show where the ground lines are.
     bits = _bits(64, 128, seed=9)
     bits[:, np.arange(128) % 16 >= 8] = False
     bits[::3, 8::16] = True
     path = tmp_path / "rom.png"
     cv2.imwrite(str(path), _photo(bits))
-    read, _, report = read_rom(path, tmp_path / "out", 64, 128, layout="tms1000")
+    read, _, report = read_rom(path, tmp_path / "out", 64, 128, layout=layout)
     assert (read == bits).all() and report["column_gap"] == [16, 8]
 
 

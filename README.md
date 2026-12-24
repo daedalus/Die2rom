@@ -90,6 +90,7 @@ these photos, so expect less on a new one. Marks fully under dirt stay hidden.
 | `--layout` | Chips | Rows × columns | Word |
 |---|---|---|---|
 | `tms1000` | TMS1000, TMS1100 | 64 × 128, 128 × 128 | 8 bits |
+| `tms1000c` | TMS1000C (CMOS) | 64 × 128 | 8 bits |
 | `tms1400` | TMS1400, TMS1470, TMS1670 | 128 × 256 | 8 bits |
 | `tms1700` | TMS1700 | 32 × 128 | 8 bits |
 | `tms0980` | TMS0980, TMS1980, TMS0270 | 128 × 144 | 9 bits |
@@ -99,7 +100,7 @@ The TMS1000 order is Sean Riddle's published bit map. The others were worked out
 [MAME](https://www.mamedev.org/)'s checksums. The MYK-82 order is
 [Travis Goodspeed's](https://github.com/travisgoodspeed/myk82rom). In `rom.bin` a 9 bit word takes two
 bytes and a 32 bit word four, high byte first. `--invert` reads a mark as 0. `--column-gap EVERY FIRST`
-says where ground lines sit, if you know (`16 8` on the TMS1000; `--layout tms1000` sets it by itself where
+says where ground lines sit, if you know (`16 8` on the TMS1000; `--layout tms1000` and `tms1000c` set it by themselves where
 many columns are blank).
 
 On some chips every contact serves two bits, one above it and one below. Add `--pairs` for those:
@@ -194,7 +195,8 @@ The tool now warns about both. A useful check on a TMS1000 or TMS1100 ROM is its
 instruction (`0x10` to `0x1F`) is nearly always followed, in program counter order, by a branch or
 call (`0x80` and up). That held for 100% of them on the M32018 and 34% on the corroded MP3438A. The
 confirmed ROMs gave 57% to 100%. Data tables lower the figure, and it cannot show whole pages in the
-wrong order. On the 9 bit chips, look for `0x080` to `0x08F` followed by `0x100` and up.
+wrong order. XL 25, a TMS1000C, gave 60% in the TMS1000 order and 82% in its own. On the 9 bit
+chips, look for `0x080` to `0x08F` followed by `0x100` and up.
 
 Limits: apart from TI chips, only one NEC uCOM-4, the MYK-82 and the CIC 3195A have been read. The bit
 orders of the uCOM-4 and the 3195A are not known here.
