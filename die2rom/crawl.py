@@ -44,6 +44,7 @@ MAX_MB = 500                    # larger images are skipped
 NAME_LIMIT = 150                # characters kept of one file or folder name
 IMAGE = r"\.(?:jpe?g|png|tiff?)"
 IMAGE_TYPES = ("image/", "application/octet-stream", "binary/octet-stream")
+DONE = "in the ledger"          # why photos processed before are left out
 FIELDS = ("file", "url", "page", "bytes", "sha1", "fetched_utc")
 _BLOG_IMAGE = (r"https?://(?:blogger\.googleusercontent\.com|\d\.bp\.blogspot\.com)/"
                r".*(?:/s\d{4}[^/]*/|=s\d{4})")
@@ -395,11 +396,21 @@ class Fetcher:
         raise Failed("too many redirects")
 
 
+def ledger_hashes(path):
+    """Hashes of the photos in a ledger (see ledger.py). Read here so this file still runs alone."""
+    with Path(path).open(newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        if "sha1" not in (reader.fieldnames or ()):
+            raise ValueError(f"not a ledger: {path}")
+        return {row["sha1"] for row in reader}
+
+
 class Crawler:
     """Walks one site's pages and saves the images they link to."""
 
     def __init__(self, site, out_dir, fetcher, min_kb=MIN_KB, max_mb=MAX_MB,
-                 max_pages=None, max_images=None, dry_run=False, match=None, say=print):
+                 max_pages=None, max_images=None, dry_run=False, match=None, say=print,
+                 done=frozenset()):
         config = SITES[site]
         self.site, self.fetcher, self.say = site, fetcher, say
         self.start = config["start"]
@@ -409,6 +420,7 @@ class Crawler:
         self.folder = Path(out_dir) / site
         self.min_bytes, self.max_bytes = min_kb * 1024, max_mb * 1024 ** 2
         self.max_pages, self.max_images, self.dry_run = max_pages, max_images, dry_run
+        self.done = done            # hashes of photos processed before
         self.counts = {"pages": 0, "images": 0, "skipped": 0}
 
     def _within(self, url):
@@ -425,12 +437,12 @@ class Crawler:
                 writer.writerow(fields)
             writer.writerow(row)
 
-    def _known(self, name):
+    def _known(self, name, reason=None):
         path = self.folder / name
         if not path.exists():
             return set()
         with path.open(newline="", encoding="utf-8") as handle:
-            return {row["url"] for row in csv.DictReader(handle)}
+            return {row["url"] for row in csv.DictReader(handle) if reason in (None, row.get("reason"))}
 
     def _skip(self, url, page, reason):
         self.counts["skipped"] += 1
@@ -471,6 +483,8 @@ class Crawler:
                     raise Failed(f"cut off after {total} of {size} bytes")
                 if total < self.min_bytes:
                     raise Failed(f"size {total} bytes")
+                if digest.hexdigest() in self.done:
+                    raise Failed(DONE)
                 part.replace(path)
             finally:
                 part.unlink(missing_ok=True)
@@ -502,6 +516,8 @@ class Crawler:
         # Images from an earlier run are kept; pages are read again, because they change.
         seen = self._known("manifest.csv") | (self._known("found.csv") if self.dry_run else set())
         self.noted = self._known("skipped.csv")
+        if self.done:
+            seen |= self._known("skipped.csv", DONE)
         queue, queued = deque(self.start), set(self.start)
         while queue:
             if self.max_pages is not None and self.counts["pages"] >= self.max_pages:
@@ -551,6 +567,8 @@ def main():
     p.add_argument("--max-mb", type=int, default=MAX_MB, help="skip larger images")
     p.add_argument("--max-pages", type=int, help="pages to read per site")
     p.add_argument("--max-images", type=int, help="images to save per site")
+    p.add_argument("--ledger", type=Path, metavar="FILE",
+                   help="photos already processed (CSV with a sha1 column); they are not kept again")
     args = p.parse_args()
     if args.list:
         for name, config in SITES.items():
@@ -566,10 +584,14 @@ def main():
         re.compile(args.match or "")
     except re.error as error:
         p.error(f"--match: {error}")
+    try:
+        done = ledger_hashes(args.ledger) if args.ledger else frozenset()
+    except (OSError, ValueError) as error:
+        p.error(f"--ledger: {error}")
 
     fetcher = Fetcher(args.out, args.delay, args.contact)
     crawlers = [Crawler(name, args.out, fetcher, args.min_kb, args.max_mb, args.max_pages,
-                        args.max_images, args.dry_run, args.match) for name in names]
+                        args.max_images, args.dry_run, args.match, done=done) for name in names]
     # Sites run side by side; the fetcher still keeps to one request at a time per host.
     with ThreadPoolExecutor(len(crawlers)) as pool:
         for crawler, counts in zip(crawlers, pool.map(Crawler.run, crawlers)):

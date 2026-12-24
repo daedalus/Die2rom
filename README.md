@@ -189,6 +189,20 @@ Rows that are nearly all full and all empty in turn look like wiring and can be 
 The uncertain list misses more errors when a photo is badly damaged or the grid is wrong. A photo
 cannot show the contents of an EPROM or flash memory, which hold charge, not shapes.
 
+## Ledger of processed photos
+
+A ledger is a CSV file that lists photos by SHA-1, so none is processed twice, whatever its file name:
+
+```bash
+python -m die2rom.ledger ledger.csv photos/*.jpg                       # new or known?
+python -m die2rom.ledger ledger.csv a.jpg --add unreadable --note "metal hides the bits"
+python -m die2rom.rom a.jpg --rows 64 --cols 128 --ledger ledger.csv   # stops if known, else adds it
+python crawl.py zeptobars --ledger ledger.csv                          # does not keep known photos
+```
+
+`rom.py --again` reads a known photo anyway. The columns are `sha1`, `result` (`read` or `unreadable`), `rom`,
+`photo` (its address) and `note`. A copy that was resized or saved again has another hash and counts as new.
+
 ## Collect die photos
 
 `die2rom.crawl` collects die photos from the public sites used for this project. It needs only Python 3.9

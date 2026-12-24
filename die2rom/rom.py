@@ -10,6 +10,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from die2rom import ledger
+
 N = 9                  # samples per patch side
 PATTERNS = 30          # leading appearance patterns used to tell cells apart
 UNSURE = 0.4           # |confidence| below this is reported; clean cells sit near 1
@@ -1141,12 +1143,21 @@ def main():
     p.add_argument("--known", metavar="WORDS",
                    help="known bytes for --layout solve, comma separated: VALUE, ADDR:VALUE or "
                         "ADDR:VALUE:MASK (e.g. 0x31,0x10:0x80:0x80)")
+    p.add_argument("--ledger", type=Path, metavar="FILE",
+                   help="list of photos already processed (CSV): stop if this one is in it, else add it")
+    p.add_argument("--again", action="store_true", help="read the photo even if --ledger lists it")
     args = p.parse_args()
     try:
+        # Known photos are told by hash, before the slow read.
+        past = ledger.lookup(args.ledger, args.image) if args.ledger and args.image.is_file() else []
+        if past and not args.again:
+            p.error(f"already processed ({ledger.describe(past)}); --again reads it anyway")
         _, _, report = read_rom(args.image, args.out, args.rows, args.cols, args.box,
                                 args.invert, args.layout, args.column_gap, args.known, args.pairs)
     except ValueError as error:
         p.error(str(error))
+    if args.ledger:
+        ledger.add(args.ledger, args.image, "read", rom=f"{args.out.resolve().name}/rom.bin")
     total = report["rows"] * report["cols"]
     print(f"read {total} bits, {report['uncertain_count']} uncertain; "
           f"check {args.out / 'rom_overlay.png'}")

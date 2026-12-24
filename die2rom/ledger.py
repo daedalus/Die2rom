@@ -1,0 +1,101 @@
+"""Keep a list of the photos already processed, told apart by the hash of the file.
+
+The list is a CSV file with one line per photo and ROM. Lines are only ever added,
+so several runs can share one file. Uses only the standard library.
+"""
+import argparse
+import csv
+import hashlib
+import io
+import re
+from pathlib import Path
+
+FIELDS = ("sha1", "result", "rom", "photo", "note")
+RESULTS = ("read", "unreadable")    # bits came out of it, or it was looked at and none can be read
+CHUNK = 1 << 20                     # bytes hashed at a time
+
+
+def file_sha1(path):
+    digest = hashlib.sha1()
+    with Path(path).open("rb") as handle:
+        while chunk := handle.read(CHUNK):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def load(book):
+    """All lines of a ledger by photo hash; a ledger that does not exist yet is empty."""
+    if not Path(book).exists():
+        return {}
+    known = {}
+    with Path(book).open(newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        if tuple(reader.fieldnames or ()) != FIELDS:
+            raise ValueError(f"not a ledger: {book}")
+        for row in reader:
+            if None in row or None in row.values() or not re.fullmatch("[0-9a-f]{40}", row["sha1"]):
+                raise ValueError(f"bad ledger line {reader.line_num}: {book}")
+            known.setdefault(row["sha1"], []).append(row)
+    return known
+
+
+def lookup(book, image):
+    """The ledger's lines for this image file, none if it is new."""
+    return load(book).get(file_sha1(image), [])
+
+
+def add(book, image, result, rom="", photo="", note=""):
+    """Add a line for this image. Returns False if the same result is already there."""
+    if result not in RESULTS:
+        raise ValueError(f"result must be one of: {', '.join(RESULTS)}")
+    # One line per entry, whatever the text holds.
+    rom, photo, note = (" ".join(str(text).split()) for text in (rom, photo, note))
+    book, digest = Path(book), file_sha1(image)
+    if any((row["result"], row["rom"]) == (result, rom) for row in load(book).get(digest, [])):
+        return False
+
+    # Written in one go, so runs side by side do not mix their lines.
+    text = io.StringIO()
+    writer = csv.writer(text, lineterminator="\n")
+    old = book.read_bytes() if book.exists() else b""
+    if not old:
+        writer.writerow(FIELDS)
+    elif not old.endswith(b"\n"):
+        text.write("\n")
+    writer.writerow((digest, result, rom, photo, note))
+    book.parent.mkdir(parents=True, exist_ok=True)
+    with book.open("ab") as handle:
+        handle.write(text.getvalue().encode())
+    return True
+
+
+def describe(rows):
+    return "; ".join(f"{row['result']} {row['rom'] or row['note']}".strip() for row in rows)
+
+
+def main():
+    p = argparse.ArgumentParser(description="Tell which photos were already processed, or record them")
+    p.add_argument("ledger", type=Path)
+    p.add_argument("images", type=Path, nargs="+", metavar="IMAGE")
+    p.add_argument("--add", choices=RESULTS, metavar="RESULT",
+                   help=f"record the images with this result: {' or '.join(RESULTS)}")
+    p.add_argument("--rom", default="", help="with --add: the file read from the photo")
+    p.add_argument("--photo", default="", help="with --add: where the photo is published")
+    p.add_argument("--note", default="", help="with --add: anything else, such as why it is unreadable")
+    args = p.parse_args()
+    if not args.add and not args.ledger.exists():
+        p.error(f"no such ledger: {args.ledger}")
+    try:
+        for image in args.images:
+            if args.add:
+                fresh = add(args.ledger, image, args.add, args.rom, args.photo, args.note)
+                print(f"{'added' if fresh else 'already there'}: {image}")
+                continue
+            rows = lookup(args.ledger, image)
+            print(f"known: {image}: {describe(rows)}" if rows else f"new: {image}")
+    except (OSError, ValueError) as error:
+        p.error(str(error))
+
+
+if __name__ == "__main__":
+    main()

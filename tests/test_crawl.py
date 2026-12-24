@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import io
 
 import pytest
@@ -275,3 +276,27 @@ def test_site_patterns(name, url, kind):
     crawler = Crawler(name, "unused", None)
     assert bool(crawler.pages.fullmatch(url)) == (kind == "pages")
     assert bool(crawler.images.fullmatch(url)) == (kind == "images")
+
+
+def test_leaves_out_photos_in_the_ledger(tmp_path, site):
+    book = tmp_path / "ledger.csv"
+    book.write_text(f"sha1,result,rom,photo,note\n{hashlib.sha1(PHOTO).hexdigest()},read,a.bin,,\n")
+    pages = {"https://dies.test/": _page("old.jpg", "new.jpg"), "https://dies.test/old.jpg": _photo(),
+             "https://dies.test/new.jpg": _photo(PHOTO[:-1] + b"!")}
+    done = crawl.ledger_hashes(book)
+    _crawl(tmp_path, pages, done=done)
+    assert [row["url"] for row in _rows(tmp_path, "manifest.csv")] == ["https://dies.test/new.jpg"]
+    assert [row["reason"] for row in _rows(tmp_path, "skipped.csv")] == [crawl.DONE]
+    assert not list(tmp_path.glob("test/images/**/old.jpg*"))
+
+    # A second run does not fetch it again; without the ledger it is wanted again.
+    web, _ = _crawl(tmp_path, pages, done=done)
+    assert not web.asked("old.jpg")
+    web, _ = _crawl(tmp_path, pages)
+    assert web.asked("old.jpg")
+
+
+def test_refuses_a_ledger_without_hashes(tmp_path):
+    (tmp_path / "x.csv").write_text("url\nhttps://dies.test/\n")
+    with pytest.raises(ValueError):
+        crawl.ledger_hashes(tmp_path / "x.csv")
