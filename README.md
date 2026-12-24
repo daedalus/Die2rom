@@ -170,6 +170,33 @@ Rows that are nearly all full and all empty in turn look like wiring and can be 
 The uncertain list misses more errors when a photo is badly damaged or the grid is wrong. A photo
 cannot show the contents of an EPROM or flash memory, which hold charge, not shapes.
 
+## Collect die photos
+
+`die2rom.crawl` collects die photos from the public sites used for this project. It needs only Python 3.9
+or later, so `die2rom/crawl.py` can be copied to another machine and run there by itself:
+
+```bash
+python crawl.py --list                                # the sites, with what to expect from each
+python crawl.py zeptobars 1801bm1 --dry-run           # only list the photos
+python crawl.py all --out die_photos --contact you@example.com
+```
+
+For each site it writes `images/`, `manifest.csv` (file, URL, page, size, SHA-1, time) and `skipped.csv`
+(what was left out and why). Run it again to continue; photos in the manifest are not fetched twice.
+`--match`, `--max-pages`, `--max-images`, `--min-kb` and `--max-mb` narrow it down. A whole site can take
+many gigabytes.
+
+- It reads each host's `robots.txt` first (as in RFC 9309), also for image hosts and redirects, and never
+  requests what is forbidden there. If the rules cannot be read, it leaves the host alone.
+- It asks for one thing at a time per host, 3 s apart (`--delay`), or slower if `Crawl-delay` says so. It
+  waits as long as `Retry-After` asks, and stops at a host that refuses three times in a row.
+- It calls itself `die-photo-crawler` and does not get around bot checks or blocks.
+- CPU Graveyard (`happytrees`) forbids the folder its photos are in, so they are only listed. ZeptoBars
+  forbids image names starting with `s` or `i`, among others. siliconpr0n.org and Visual 6502 at times show
+  a bot check; `archive` reads the Internet Archive's copy of siliconpr0n.org.
+
+`robots.txt` is not a license: check each site's terms before you republish a photo.
+
 ## Important interpretation rules
 
 - Candidate regions are image-structure hypotheses, not labels such as ROM, RAM, CPU, or ALU.

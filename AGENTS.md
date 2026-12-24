@@ -97,8 +97,10 @@ writes them as a Verilog ROM.
 | `die2rom/cli.py` | argparse entry point (`python -m die2rom.cli IMAGE ...`) |
 | `die2rom/pipeline.py` | Tiled die-photo analysis: tiling, tilt/leveling, periodicity map, region proposal, coarse/large-cell passes, confidence grading, output writing, Verilog scaffold |
 | `die2rom/rom.py` | mask ROM reader (`python -m die2rom.rom`): grid fit, bit classification, shared contacts (`--pairs`), chip layouts, layout solver ported from zorrom, Verilog ROM |
+| `die2rom/crawl.py` | die photo crawler (`python -m die2rom.crawl`): standard library only, keeps to robots.txt |
 | `die2rom/__init__.py` | package version |
 | `tests/test_pipeline.py` | unit and integration tests over synthetic die images |
+| `tests/test_crawl.py` | crawler tests over a pretend web; they never go online |
 | `tests/test_rom.py` | ROM reader and solver tests over synthetic arrays |
 | `requirements.txt` | runtime deps: numpy, opencv-python, Pillow |
 
