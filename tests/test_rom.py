@@ -688,3 +688,52 @@ def test_keeps_the_plain_read_unless_local_contrast_is_clearly_better():
     plain = _find_grid(stack, 32, 48, 12)[0]
     local = _find_grid(np.dstack([_local_contrast(photo, 12), stack]), 32, 48, 12)[0]
     assert local < plain + LOCAL_GAIN
+
+
+def _strap_photo(gap_row):
+    """32 rows of bits with a strap after 16, and one more row of marks past the bottom.
+
+    The first row below the strap lies in the wide gap (MP2139), or the strap has the gap alone.
+    """
+    marks = _bits(34, 48, seed=15)
+    marks[16] = False
+    marks[16, ::16] = True                         # the strap's own few contacts
+    rows = np.arange(34)
+    ys = 8 + rows * 14 + (rows >= 16) * 2 + (rows >= 17) * gap_row
+    return _uneven_photo(marks, 7 + np.arange(48) * 12, ys), np.delete(marks, 16, axis=0)[:32]
+
+
+@pytest.mark.parametrize("gap_row", [2, 5])
+def test_regression_row_hidden_beside_strap(gap_row):
+    # The last 16 rows were read one row too low: the extra row at the bottom took the place.
+    photo, bits = _strap_photo(gap_row)
+    z, *_ = read_bits(photo, 32, 48)
+    assert ((z > 0) == bits).all()
+
+
+def test_regression_layout_sets_the_column_gap(tmp_path):
+    # Monkey See: half the columns are blank, so the marks do not show where the ground lines are.
+    bits = _bits(64, 128, seed=9)
+    bits[:, np.arange(128) % 16 >= 8] = False
+    bits[::3, 8::16] = True
+    path = tmp_path / "rom.png"
+    cv2.imwrite(str(path), _photo(bits))
+    read, _, report = read_rom(path, tmp_path / "out", 64, 128, layout="tms1000")
+    assert (read == bits).all() and report["column_gap"] == [16, 8]
+
+
+def test_full_strap_is_never_a_silent_slip():
+    # Adversarial: a strap as full of contacts as the rows, a pitch from its neighbor, looks like a row.
+    marks = _bits(33, 48, seed=16)
+    ys = 8 + np.arange(33) * 14 + (np.arange(33) >= 17) * 10
+    z, _, found_y, _, missed = read_bits(_uneven_photo(marks, 7 + np.arange(48) * 12, ys), 32, 48)
+    kept = np.delete(marks, 16, axis=0)
+    assert ((z > 0) == kept).all() or missed
+
+
+def test_layout_gap_is_not_used_where_marks_show_it(tmp_path):
+    # Falsification: with marks in every column the photo decides, whatever the layout says.
+    bits = _bits(64, 128, seed=17)
+    cv2.imwrite(str(tmp_path / "rom.png"), _photo(bits, group=32))
+    read, _, report = read_rom(tmp_path / "rom.png", tmp_path / "out", 64, 128, layout="tms1000")
+    assert (read == bits).all() and report["column_gap"] is None
