@@ -89,6 +89,7 @@ writes them as a Verilog ROM.
 32. Do not run the full pytest suite unless a source file was modified.
 33. When implementing a confidence rule or threshold, verify it against the existing
     synthetic fixtures and record the measured effect in a test rather than guessing.
+34. If you find code, see what can be cannibalized to help our extraction.
 
 ## Key Files
 
