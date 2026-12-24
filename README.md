@@ -73,6 +73,12 @@ Arrays of 8192 cells or more are then sorted a second time, taught by the cells 
 photos with known contents this cut the wrong bits from 196 to 135, and those not marked as uncertain from
 33 to 13. A few photos got up to 4 bits worse.
 
+Dirt often darkens the middle of a mark, which then looks like a blank. In a last step every spot of a
+cell gets one small vote and spots that look like neither kind get none. A blank with the outline of a mark on all
+four sides becomes a mark, always listed as uncertain. On 22 photos with known contents this cut the wrong bits
+from 248 to 180, 74 turned rightly and 6 wrongly, and made no photo worse. The thresholds were chosen on
+these photos, so expect less on a new one. Marks fully under dirt stay hidden.
+
 - `rom.v`: synchronous Verilog ROM; `rom.bin`: the same contents as bytes
 - `rom_bits.txt`: the bits as they lie on the die, 1 for a mark
 - `rom_overlay.png`: what was read; cyan is a mark, black a blank, magenta uncertain. **Always check it.**
