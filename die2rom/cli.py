@@ -3,9 +3,9 @@ from pathlib import Path
 from .pipeline import analyze
 
 def main():
-    p = argparse.ArgumentParser(description="Die2RTL image-analysis prototype")
+    p = argparse.ArgumentParser(description="die2rom image-analysis prototype")
     p.add_argument("image", type=Path)
-    p.add_argument("--out", type=Path, default=Path("die2rtl_run"))
+    p.add_argument("--out", type=Path, default=Path("die2rom_run"))
     p.add_argument("--tile", type=int, default=1024)
     p.add_argument("--overlap", type=int, default=128)
     p.add_argument("--min-area", default="0.25%",

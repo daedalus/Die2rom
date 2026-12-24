@@ -542,11 +542,11 @@ def analyze(image_path, out_dir, tile=1024, overlap=128, min_area=None,
 
 
 def verilog_scaffold(regions):
-    return f"""// Die2RTL generated scaffold
+    return f"""// die2rom generated scaffold
 // Candidate image regions: {len(regions)}
 // No electrical connectivity has been established.
-// Do not treat this module as recovered chip RTL.
-module die2rtl_candidate (
+// Do not treat this module as the recovered chip.
+module die2rom_candidate (
     input  wire clk,
     input  wire rst_n,
     input  wire [7:0] observed_inputs,

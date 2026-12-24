@@ -2,4 +2,5 @@ __pycache__/
 .pytest_cache/
 .venv/
 runs/
-die2rtl_run/
+die2rom_run/
+die2rom_out/

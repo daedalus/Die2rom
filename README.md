@@ -1,6 +1,6 @@
-# Die2RTL — image-to-circuit reverse-engineering prototype
+# die2rom — image-to-circuit reverse-engineering prototype
 
-**Status:** research prototype, not a transistor extractor and not a claim of recovered RTL.
+**Status:** research prototype, not a transistor extractor and not a claim of a recovered circuit.
 The one exception is mask ROM contents; see [Read a mask ROM](#read-a-mask-rom).
 
 This version is an auditable image-analysis front end. It:
@@ -33,7 +33,7 @@ pip install -r requirements.txt
 ## Run
 
 ```bash
-python -m die2rtl.cli path/to/die.png --out runs/die1 --tile 1024 --overlap 128
+python -m die2rom.cli path/to/die.png --out runs/die1 --tile 1024 --overlap 128
 ```
 
 Options: `--threshold` (periodicity score needed to join a region, default 0.35),
@@ -49,28 +49,30 @@ Outputs:
 - `regions.json`: source-pixel coordinates, score, pitch and confidence for each region.
   On a leveled photo `corners_xy` is the exact box and `bbox_xywh` its upright bounds
 - `tiles/`: enhanced tiles for inspection
-- `candidate.v`: safe RTL scaffold (no invented logic)
+- `candidate.v`: safe Verilog scaffold (no invented logic)
 
 Tests: `pip install pytest && python -m pytest` (one test needs Icarus Verilog and is skipped
 without it)
 
 ## Read a mask ROM
 
-If each programmed cell shows a visible mark, `die2rtl.rom` can read the bits and write a real
+If each programmed cell shows a visible mark, `die2rom.rom` can read the bits and write a real
 Verilog ROM:
 
 ```bash
-python -m die2rtl.rom die.jpg --box 3118 3221 2652 1554 --rows 64 --cols 128 --layout tms1000 --out runs/rom
+python -m die2rom.rom die.jpg --box 3118 3221 2652 1554 --rows 64 --cols 128 --layout tms1000 --out runs/rom
 ```
 
 You supply the box around the array, cut to within about a cell, and the number of rows and columns
 of bits. Ground lines between the bits are not counted. The reader places the grid, sorts the cells
-into marked and blank without any examples, and lists the cells it is unsure of.
+into marked and blank without any examples, and lists the cells it is unsure of. Lines may sit in
+pairs or have wide gaps between groups, and alternate rows or columns may look different.
 
 - `rom.v`: synchronous Verilog ROM; `rom.bin`: the same contents as bytes
 - `rom_bits.txt`: the bits as they lie on the die, 1 for a mark
 - `rom_overlay.png`: what was read; cyan is a mark, black a blank, magenta uncertain. **Always check it.**
-- `rom.json`: grid positions and the uncertain cells
+- `rom.json`: grid positions, the uncertain cells and `quality` (good reads are near 0.5 or above; below
+  0.3 the tool warns that the bits may show the wiring, not the marks)
 
 `--layout raw` (default) gives one word per physical row. These give words in address order:
 
@@ -91,7 +93,7 @@ says where ground lines sit, if you know (`16 8` on the TMS1000).
 On some chips every contact serves two bits, one above it and one below. Add `--pairs` for those:
 
 ```bash
-python -m die2rtl.rom rom20x7.tif --box 270 400 6590 2360 --rows 256 --cols 544 --pairs --layout myk82 --out runs/myk82
+python -m die2rom.rom rom20x7.tif --box 270 400 6590 2360 --rows 256 --cols 544 --pairs --layout myk82 --out runs/myk82
 ```
 
 `--rows` counts bits, so there is one more row of contacts than half of it. The reader finds gaps between
@@ -127,6 +129,18 @@ read from photos too:
 
 Two bits of the MYK-82 dump are taken as errors in the dump, because both photos show the opposite.
 
+Uneven arrays, with the reader before and after it learned about them. The settings were chosen on these
+three photos, so expect less on a new chip:
+
+| Chip | Photo | Wrong bits before | Now | Not listed as uncertain | Checked against |
+|---|---|---|---|---|---|
+| HP-35 ROM 1818-0006 | [Peter Monta](http://www.pmonta.com/calculators/hp-35/chips/index.html) | 8 of 2560 | 0 | 0 | his listing |
+| TI TMS0119 | [ZeptoBars](https://zeptobars.com/en/read/Ti-TMS0119-single-chip-calculator-Texas-Instruments-1971-TI-2500) | 1728 of 3520 | 18 | 3 | a read checked by eye |
+| Milandr 1986VE91T | [ZeptoBars](https://zeptobars.com/en/read/MDR32F9Q2I-1986VE91T-whats-inside-russian-arm) | 2687 of 8192 | 76 | 41 | a corrected read |
+
+Many of the wrong Milandr cells look clean and empty in the photo, so doubt cannot be raised. All three reads
+warn about marks in a gap; on these chips that is a strap with contacts of its own.
+
 Another 57 reads of TI chips, two of them of one Battleship die, now have the SHA-1 of a MAME dump:
 
 - 5 were exact as read. The rest needed 1 to 30 bits changed, 339 of 761,856 bits (0.04%) in all.
@@ -152,6 +166,7 @@ wrong order. On the 9 bit chips, look for `0x080` to `0x08F` followed by `0x100`
 Limits: apart from TI chips, only one NEC uCOM-4, the MYK-82 and the CIC 3195A have been read. The bit
 orders of the uCOM-4 and the 3195A are not known here.
 The orders of the TMS1500, TP0320 and TP0456 are not known either, so only their raw bits can be read.
+Rows that are nearly all full and all empty in turn look like wiring and can be misread.
 The uncertain list misses more errors when a photo is badly damaged or the grid is wrong. A photo
 cannot show the contents of an EPROM or flash memory, which hold charge, not shapes.
 
@@ -159,7 +174,7 @@ cannot show the contents of an EPROM or flash memory, which hold charge, not sha
 
 - Candidate regions are image-structure hypotheses, not labels such as ROM, RAM, CPU, or ALU.
 - A single top-metal die image generally cannot expose transistor connectivity.
-- `candidate.v` is intentionally a stub. Generating functional RTL requires extracted connectivity and validated logic, not visual resemblance.
+- `candidate.v` is intentionally a stub. Generating a working circuit requires extracted connectivity and validated logic, not visual resemblance.
 - Use multiple delayered images (one per layer) and physical scale calibration for serious netlist reconstruction.
 
 ## Known limits

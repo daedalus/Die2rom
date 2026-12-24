@@ -1,14 +1,14 @@
-# AGENTS.md — Die2RTL
+# AGENTS.md — die2rom
 
-Die2RTL is an image-to-circuit reverse-engineering prototype: it finds 2-D periodic
+die2rom is an image-to-circuit reverse-engineering prototype: it finds 2-D periodic
 texture in a die photograph (repeated cells), groups it into candidate regions, and
 emits a deliberately conservative Verilog scaffold. It is **not** a transistor extractor
-and **not** a claim of recovered RTL.
+and **not** a claim of a recovered circuit.
 
 Regions are heuristic image-structure hypotheses, not circuit blocks. Never label a
 region as a specific function (ROM, RAM, CPU, ALU) or claim connectivity that the image
 does not show. `candidate.v` must stay a stub until netlist evidence exists.
-The one exception is `die2rtl/rom.py`: it reads mask ROM bits the user has boxed and
+The one exception is `die2rom/rom.py`: it reads mask ROM bits the user has boxed and
 writes them as a Verilog ROM.
 
 ## References (read on demand)
@@ -16,7 +16,7 @@ writes them as a Verilog ROM.
 | File | Open when |
 |------|-----------|
 | `README.md` | Changing CLI flags, outputs, interpretation rules, known limits, or the photo table. |
-| `die2rtl/pipeline.py` | Changing detection, scoring, confidence grading, region merging, or output writing. |
+| `die2rom/pipeline.py` | Changing detection, scoring, confidence grading, region merging, or output writing. |
 | `requirements.txt` | Adding or checking runtime dependencies. |
 
 ## Hard Rules
@@ -28,7 +28,7 @@ writes them as a Verilog ROM.
    existing example in `pipeline.py` and match it: function shape, constant naming,
    return tuples, docstring style. Concretely:
    - Tuning constants live as module-level named constants at the top of
-     `die2rtl/pipeline.py` with a short comment; no magic numbers in function bodies.
+     `die2rom/pipeline.py` with a short comment; no magic numbers in function bodies.
    - Detection passes combine in `find_regions`; every pass is a pure function taking
      arrays (or an image) and returning regions/arrays, so it can be unit-tested without
      writing files.
@@ -36,7 +36,7 @@ writes them as a Verilog ROM.
      working around it locally, and say so.
 2. Never bypass the pre-commit hooks (`--no-verify`). Fix the warnings, then recommit.
 3. Always fix impactguard breaking changes.
-4. Never commit binary files, images, or run output (`runs/`, `die2rtl_run/`). Write
+4. Never commit binary files, images, or run output (`runs/`, `die2rom_run/`). Write
    artifacts outside the repo.
 5. Before deleting code, find where it should be wired first; if not found, clean up.
    Stay strictly within the scope of the removal.
@@ -94,10 +94,10 @@ writes them as a Verilog ROM.
 
 | File | Purpose |
 |------|---------|
-| `die2rtl/cli.py` | argparse entry point (`python -m die2rtl.cli IMAGE ...`) |
-| `die2rtl/pipeline.py` | Tiled die-photo analysis: tiling, tilt/leveling, periodicity map, region proposal, coarse/large-cell passes, confidence grading, output writing, Verilog scaffold |
-| `die2rtl/rom.py` | mask ROM reader (`python -m die2rtl.rom`): grid fit, bit classification, shared contacts (`--pairs`), chip layouts, layout solver ported from zorrom, Verilog ROM |
-| `die2rtl/__init__.py` | package version |
+| `die2rom/cli.py` | argparse entry point (`python -m die2rom.cli IMAGE ...`) |
+| `die2rom/pipeline.py` | Tiled die-photo analysis: tiling, tilt/leveling, periodicity map, region proposal, coarse/large-cell passes, confidence grading, output writing, Verilog scaffold |
+| `die2rom/rom.py` | mask ROM reader (`python -m die2rom.rom`): grid fit, bit classification, shared contacts (`--pairs`), chip layouts, layout solver ported from zorrom, Verilog ROM |
+| `die2rom/__init__.py` | package version |
 | `tests/test_pipeline.py` | unit and integration tests over synthetic die images |
 | `tests/test_rom.py` | ROM reader and solver tests over synthetic arrays |
 | `requirements.txt` | runtime deps: numpy, opencv-python, Pillow |
@@ -105,7 +105,7 @@ writes them as a Verilog ROM.
 ## CLI
 
 ```bash
-python -m die2rtl.cli path/to/die.png --out runs/die1 --tile 1024 --overlap 128
+python -m die2rom.cli path/to/die.png --out runs/die1 --tile 1024 --overlap 128
 ```
 
 Flags: `--out`, `--tile`, `--overlap`, `--min-area` (px or share like `1%`, default
@@ -117,7 +117,7 @@ Outputs written under `--out`: `overview.png`, `periodicity.png`, `regions.json`
 
 ## Pipeline Stages
 
-In `die2rtl/pipeline.py`:
+In `die2rom/pipeline.py`:
 
 1. `normalize_colors` (optional) — per-channel 1–99 percentile stretch.
 2. `estimate_tilt` / `level` — find rotation in ±5°, level with an affine matrix.
@@ -143,7 +143,7 @@ In `die2rtl/pipeline.py`:
 - No lint/type-check config in this repo yet. When adding tooling, follow the sibling
   projects: `ruff format` / `ruff check`, strict mypy, `lizard --CCN=15`.
 - `git status` must stay clean of generated images/JSON/tiles; `runs/` and
-  `die2rtl_run/` are gitignored.
+  `die2rom_run/` are gitignored.
 
 ## Workflow: finish a task
 
@@ -156,14 +156,14 @@ In `die2rtl/pipeline.py`:
 ## Layout
 
 ```
-die2rtl/
+die2rom/
   __init__.py     __version__
   cli.py           argparse CLI
   pipeline.py      all analysis, grading and output logic
 tests/
   test_pipeline.py synthetic-die tests
 requirements.txt  numpy, opencv-python, Pillow
-runs/, die2rtl_run/  generated output (gitignored)
+runs/, die2rom_run/  generated output (gitignored)
 ```
 
 ## Known Limits

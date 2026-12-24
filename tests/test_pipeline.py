@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 import pytest
 
-from die2rtl.pipeline import (CHANNELS, PITCHES, analyze, estimate_tilt, find_regions, iter_tiles, lattice, level,
+from die2rom.pipeline import (CHANNELS, PITCHES, analyze, estimate_tilt, find_regions, iter_tiles, lattice, level,
                               merge_coarse, normalize_colors, periodicity_map)
 
 ARRAY = (320, 256, 384, 320)   # x, y, w, h
