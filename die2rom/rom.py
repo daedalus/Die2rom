@@ -43,6 +43,11 @@ RELEARN_FOLDS = 3      # a cell is judged only by what the other parts taught
 RELEARN_ROUNDS = 3     # passes, each taught by the one before
 RELEARN_SKIP = 0.02    # share of the least certain cells that teach nothing
 RELEARN_LIMIT = 0.01   # a second pass that changes more of all cells is not believed
+VOTE_LIMIT = 3.0       # most that one spot of a cell can say for either kind
+VOTE_STRANGE = 4.0     # a spot this many spreads from both kinds is dirt and says nothing
+VOTE_AROUND = 11       # cells across the area whose blanks a cell is compared with
+VOTE_MARK = 0.3        # vote (-1 blank, 1 mark) from which a cell read as blank becomes a mark
+VOTE_DOUBT = 0.2       # and from which it is at least uncertain
 HIDES = 2.5            # a gap of this many pitches has room for a strap and a line
 LINE_COST = 0.05       # quality that a line moved into such a gap may cost
 WIDE = 1.4             # a gap of this many pitches could hide a line
@@ -594,6 +599,67 @@ def _relearn(raw, z):
     return np.where(found > 0, 1, -1) * np.where(changed, np.minimum(sure, HALF_SURE), sure)
 
 
+def _spot_votes(raw, mark, blank):
+    """How much each spot of each cell looks like a mark (> 0) or a blank, dirt left out."""
+    votes = np.empty(raw.shape[:2])
+    for k in range(raw.shape[1]):
+        away, size = [], []
+        for kind in (mark, blank):
+            cells = raw[kind, k]
+            middle = np.median(cells, axis=0)
+            cov = np.cov((cells - middle).T).reshape(raw.shape[2], -1)
+            cov += (1e-2 * np.trace(cov) / len(cov) + 1e-9) * np.eye(len(cov))
+            off = raw[:, k] - middle
+            away.append(np.einsum("ij,ij->i", off @ np.linalg.inv(cov), off))
+            size.append(np.linalg.slogdet(cov)[1])
+        known = np.minimum(*away) < VOTE_STRANGE ** 2
+        votes[:, k] = known * np.clip((away[1] - away[0] + size[1] - size[0]) / 2, -VOTE_LIMIT, VOTE_LIMIT)
+    return votes
+
+
+def _less_shade(vote, blank):
+    """Take off how far the blanks around each cell lean to one kind, itself left out."""
+    window = (VOTE_AROUND, VOTE_AROUND)
+    count = blank.astype(np.float32)
+    lean = ((vote + 1) * blank).astype(np.float32)
+    total, cells = (cv2.boxFilter(part, -1, window, normalize=False, borderType=cv2.BORDER_CONSTANT) - part
+                    for part in (lean, count))
+    return vote - total / np.maximum(cells, 1)
+
+
+def _outvote_dirt(raw, z):
+    """Turn blanks into uncertain marks where the parts free of dirt look like one.
+
+    Dirt darkens the middle of a mark, and the whole then looks more like a blank. Here
+    every spot has one small vote, so dirt only counts where it lies. The other way round is
+    rare: dirt on a blank seldom has the outline of a mark.
+    """
+    flat = z.ravel()
+    mark, blank = flat > UNSURE, flat < -UNSURE
+    if min(mark.sum(), blank.sum()) <= raw.shape[-1]:
+        return z
+    votes = _spot_votes(raw.reshape(len(raw), N * N, -1).astype(float), mark, blank)
+
+    # Rate the whole cell and each side of it: -1 is the usual blank, 1 the usual mark.
+    down, right = np.indices((N, N)).reshape(2, -1) - N // 2
+    rated = []
+    for part in (down >= -N, down <= -abs(right), down >= abs(right),
+                 right <= -abs(down), right >= abs(down)):
+        vote = votes[:, part].mean(axis=1)
+        low, high = np.median(vote[blank]), np.median(vote[mark])
+        if high <= low:
+            return z
+        rated.append(_less_shade((2 * (vote - low) / (high - low) - 1).reshape(z.shape), z <= 0))
+    whole, sides = rated[0], np.min(rated[1:], axis=0)
+    # Spots that sort many cells differently do not show the marks.
+    if ((whole > 0) != (z > 0)).mean() > HALF_LIMIT:
+        return z
+
+    doubt = (z <= 0) & (whole > VOTE_DOUBT)
+    turned = doubt & (whole > VOTE_MARK) & (sides > 0)
+    return np.where(turned, HALF_SURE, np.where(doubt, np.maximum(z, -HALF_SURE), z))
+
+
 def _refit(score, stack, xs, ys, cell, axis, gap=None):
     """Refit one axis to where cells are clear-cut and vary; empty strips never vary."""
     along = stack.shape[axis]
@@ -746,7 +812,7 @@ def read_bits(image, rows, cols, column_gap=None):
         raise ValueError("the cells do not fall into two kinds; is the box right?")
     _, z, xs, ys, oddness, missed = _close_gap(stack, best, cell)
     raw = _patches(stack, xs, ys, cell)
-    return _check_halves(raw, _relearn(raw, z)), xs, ys, oddness, missed
+    return _check_halves(raw, _outvote_dirt(raw, _relearn(raw, z))), xs, ys, oddness, missed
 
 
 def _slope(response, limit=MAX_SLOPE):

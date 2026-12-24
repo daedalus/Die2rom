@@ -7,8 +7,8 @@ import numpy as np
 import pytest
 
 from die2rom.rom import (ALIKE, CHIP_LAYOUTS, LOCAL_GAIN, N, ODD, PAIR_LAYOUTS, POOR, RELEARN_LIMIT, UNSURE,
-                         _check_halves, _features, _find_grid, _local_contrast, _relearn, myk82_words, parse_known,
-                         read_bits, read_pairs, read_rom, solve_layout, tms0980_words, tms1000_bytes, tms1400_bytes,
+                         _check_halves, _features, _find_grid, _local_contrast, _outvote_dirt, _relearn, myk82_words,
+                         parse_known, read_bits, read_pairs, read_rom, solve_layout, tms0980_words, tms1000_bytes, tms1400_bytes,
                          tms1700_bytes, verilog)
 
 
@@ -785,3 +785,71 @@ def test_relearning_leaves_small_arrays_alone():
     bits, raw = _marked_patches((32, 64))
     first = np.where(bits, 0.9, -0.8)
     assert (_relearn(raw, first) == first).all()
+
+
+def _outlined_patches(shape=(64, 128), seed=6):
+    """Noisy patches in which marks have a bright middle and a dark outline, on striped wiring."""
+    rng = np.random.default_rng(seed)
+    bits = _bits(*shape, seed=seed)
+    raw = rng.normal(0, 0.3, (bits.size, N, N, 2))
+    raw[:, :, ::4] += 0.5
+    raw[bits.ravel()] -= 3
+    raw[bits.ravel(), 2:-2, 2:-2] += 6
+    return bits, raw
+
+
+def test_regression_dirty_marks_read_as_blank():
+    bits, raw = _outlined_patches()
+    first = np.where(bits, 1.0, -1.0)
+    dirty = bits & (np.random.default_rng(7).random(bits.shape) < 0.02)
+    # Dirt darkens the middle; the outline still shows.
+    raw[dirty.ravel(), 3:-3, 3:-3] = -9
+    first[dirty] = -0.9
+    z = _outvote_dirt(raw, first)
+    assert dirty.sum() >= 30 and (z > 0)[dirty].mean() > 0.9
+    assert (np.abs(z[dirty]) < UNSURE).all()
+    assert (z == first)[~dirty].all()
+
+
+def test_dirt_on_blanks_does_not_make_marks():
+    # Adversarial: the same spot of dirt, a dark blot over all, or half a mark, each on blanks.
+    bits, raw = _outlined_patches(seed=8)
+    first = np.where(bits, 1.0, -1.0)
+    spots = np.flatnonzero(~bits)[::60]
+    raw[spots[0::3], 3:-3, 3:-3] = -9
+    raw[spots[1::3]] = -9
+    raw[spots[2::3], :, N // 2 + 1:] = raw[np.flatnonzero(bits)[0], :, N // 2 + 1:]
+    assert ((_outvote_dirt(raw, first) > 0) == bits).all()
+
+
+def test_dirt_vote_allows_for_shade():
+    # In a shaded corner every blank leans to the marks; only a real dirty mark may turn.
+    bits, raw = _outlined_patches(seed=12)
+    first = np.where(bits, 1.0, -1.0)
+    down, right = np.indices(bits.shape)
+    shade = np.exp(-(down ** 2 + right ** 2) / 200)
+    mark, blank = (raw[bits.ravel() == kind].mean(axis=0) for kind in (True, False))
+    raw += (0.7 * shade * ~bits).ravel()[:, None, None, None] * (mark - blank)
+    dirty = np.zeros(bits.shape, bool)
+    dirty[tuple(np.argwhere(bits & (shade > 0.5))[20])] = True
+    raw[dirty.ravel(), 3:-3, 3:-3] = -9
+    first[dirty] = -0.9
+    assert ((_outvote_dirt(raw, first) > 0) == bits).all()
+
+
+def test_dirt_vote_needs_marks_that_look_different():
+    # Falsification: patches of pure noise, or an array without marks, change nothing.
+    raw = np.random.default_rng(9).normal(0, 1, (32 * 64, N, N, 2))
+    for first in (np.where(_bits(32, 64, seed=9), 1.0, -1.0), np.full((32, 64), -1.0)):
+        assert ((_outvote_dirt(raw, first) > 0) == (first > 0)).all()
+
+
+def test_reads_marks_with_a_dirty_middle():
+    bits = _bits(64, 128, seed=10)
+    xs, ys = 10 + np.arange(128) * 14, 10 + np.arange(64) * 16
+    photo = _uneven_photo(bits, xs, ys)
+    dirty = bits & (np.random.default_rng(11).random(bits.shape) < 0.01)
+    for r, c in np.argwhere(dirty):
+        cv2.circle(photo, (int(xs[c]), int(ys[r])), 3, (15, 25, 30), -1)
+    z, *_ = read_bits(photo, 64, 128)
+    assert dirty.sum() >= 15 and ((z > 0) == bits).all()
