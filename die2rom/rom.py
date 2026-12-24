@@ -14,6 +14,8 @@ from die2rom import ledger
 
 N = 9                  # samples per patch side
 PATTERNS = 30          # leading appearance patterns used to tell cells apart
+FLAT = 4.0             # grey levels added to the local spread, so that film grain does not count
+STRONGEST = 3.0        # local contrast is cut off at this many spreads
 UNSURE = 0.4           # |confidence| below this is reported; clean cells sit near 1
 ODD = 4.0              # a cell this many times less typical than the median is suspect
 DRIFT = 0.35           # cells may drift this far, in cells, from an even grid
@@ -25,6 +27,8 @@ TWINS = np.arange(-7, 8) * 0.05  # how far every second line may sit from midway
 TWIN_COST = 0.05       # what such pairs have to earn, in standard deviations of the profile
 CLEAN = 0.4            # spread below which lines read apart are believed
 POOR = 0.3             # quality below which a read is doubtful as a whole
+CLEAR = 0.7            # quality from which a photo is not searched again with local contrast
+LOCAL_GAIN = 0.05      # how much better local contrast has to make it
 GOOD = 0.5             # quality from which alternate lines need not be read apart
 APART_GAIN = 0.1       # how much better reading them apart has to be
 HALF_LIMIT = 0.01      # a half that reads more of all cells differently proves nothing
@@ -344,6 +348,20 @@ def _patches(stack, xs, ys, cell):
     return out.transpose(0, 2, 1, 3, 4).reshape(len(ys) * len(xs), N, N, -1)
 
 
+def _local_contrast(image, cell):
+    """How far each pixel is from its surroundings, in units of their own spread.
+
+    Faint marks count as much as strong ones. This is the comparison Sauvola's
+    threshold makes, without cutting it down to black and white.
+    """
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    window = (int(cell) | 1,) * 2
+    mean = cv2.blur(gray, window)
+    spread = np.sqrt(np.maximum(cv2.blur(gray ** 2, window) - mean ** 2, 0))
+    contrast = np.clip((gray - mean) / (spread + FLAT), -STRONGEST, STRONGEST)
+    return cv2.GaussianBlur(contrast, (0, 0), max(0.6, 0.08 * cell))
+
+
 def _features(image, cell):
     """Return image channels with shading removed; the last is a signed contrast."""
     h, w = image.shape[:2]
@@ -561,26 +579,9 @@ def _missed(score, stack, xs, ys, cell, share):
     return found
 
 
-def read_bits(image, rows, cols, column_gap=None):
-    """Read a rows x cols array filling the image.
-
-    Returns (confidence, column x, row y, oddness, missed); confidence > 0 means a
-    mark, and missed lists places where the grid leaves marks out.
-    Several ways of finding the grid are tried. The one kept separates the cells
-    most cleanly while every column varies.
-    """
-    if min(rows, cols) < 4:
-        raise ValueError("at least 4 rows and 4 columns are needed")
-    if column_gap and not 1 <= column_gap[1] <= column_gap[0]:
-        raise ValueError("--column-gap needs 1 <= FIRST <= EVERY")
-    h, w = image.shape[:2]
-    cell = min(w / cols, h / rows)
-    if cell > MAX_CELL:
-        factor = MAX_CELL / cell
-        small = cv2.resize(image, None, fx=factor, fy=factor, interpolation=cv2.INTER_AREA)
-        z, xs, ys, odd, missed = read_bits(small, rows, cols, column_gap)
-        return z, (xs + 0.5) / factor - 0.5, (ys + 0.5) / factor - 0.5, odd, missed
-    stack = _features(image, cell)
+def _find_grid(stack, rows, cols, cell, column_gap=None):
+    """Return (quality, confidence, column x, row y, oddness, missed) of the best grid, or None."""
+    h, w = stack.shape[:2]
     contrast, odd = stack[..., -1], stack[..., -2]
 
     def distinct(profiles, n, gap=None):
@@ -622,6 +623,38 @@ def read_bits(image, rows, cols, column_gap=None):
                 best = (quality, z, xs, ys, oddness, missed)
             if moved < 0.15 * cell:
                 break
+    return best
+
+
+def read_bits(image, rows, cols, column_gap=None):
+    """Read a rows x cols array filling the image.
+
+    Returns (confidence, column x, row y, oddness, missed); confidence > 0 means a
+    mark, and missed lists places where the grid leaves marks out.
+    Several ways of finding the grid are tried. The one kept separates the cells
+    most cleanly while every column varies.
+    """
+    if min(rows, cols) < 4:
+        raise ValueError("at least 4 rows and 4 columns are needed")
+    if column_gap and not 1 <= column_gap[1] <= column_gap[0]:
+        raise ValueError("--column-gap needs 1 <= FIRST <= EVERY")
+    h, w = image.shape[:2]
+    cell = min(w / cols, h / rows)
+    if cell > MAX_CELL:
+        factor = MAX_CELL / cell
+        small = cv2.resize(image, None, fx=factor, fy=factor, interpolation=cv2.INTER_AREA)
+        z, xs, ys, odd, missed = read_bits(small, rows, cols, column_gap)
+        return z, (xs + 0.5) / factor - 0.5, (ys + 0.5) / factor - 0.5, odd, missed
+    stack = _features(image, cell)
+    best = _find_grid(stack, rows, cols, cell, column_gap)
+
+    # Local contrast brings out marks that fade, but can also make a grid half a cell off
+    # look clean, so it has to be clearly better.
+    if best is None or best[0] < CLEAR:
+        sharper = np.dstack([_local_contrast(image, cell), stack])
+        found = _find_grid(sharper, rows, cols, cell, column_gap)
+        if found and (best is None or found[0] > best[0] + LOCAL_GAIN):
+            best, stack = found, sharper
     if best is None:
         raise ValueError("the cells do not fall into two kinds; is the box right?")
     _, z, xs, ys, oddness, missed = best

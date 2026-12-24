@@ -67,6 +67,8 @@ You supply the box around the array, cut to within about a cell, and the number 
 of bits. Ground lines between the bits are not counted. The reader places the grid, sorts the cells
 into marked and blank without any examples, and lists the cells it is unsure of. Lines may sit in
 pairs or have wide gaps between groups, and alternate rows or columns may look different.
+Where the first read is not clear, it is repeated with local contrast (each pixel against its
+surroundings), which helps when marks fade across the photo. It cannot show bits hidden by dirt or metal.
 
 - `rom.v`: synchronous Verilog ROM; `rom.bin`: the same contents as bytes
 - `rom_bits.txt`: the bits as they lie on the die, 1 for a mark

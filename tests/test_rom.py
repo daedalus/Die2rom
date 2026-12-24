@@ -6,7 +6,8 @@ import cv2
 import numpy as np
 import pytest
 
-from die2rom.rom import (ALIKE, CHIP_LAYOUTS, N, ODD, PAIR_LAYOUTS, POOR, UNSURE, _check_halves, myk82_words, parse_known,
+from die2rom.rom import (ALIKE, CHIP_LAYOUTS, LOCAL_GAIN, N, ODD, PAIR_LAYOUTS, POOR, UNSURE, _check_halves,
+                         _features, _find_grid, _local_contrast, myk82_words, parse_known,
                          read_bits, read_pairs, read_rom, solve_layout, tms0980_words, tms1000_bytes, tms1400_bytes,
                          tms1700_bytes, verilog)
 
@@ -624,7 +625,7 @@ def test_banks_under_thin_film_help_each_other(tmp_path):
     image, boxes = _film_banks(grid)
     alone = [read_bits(image[y:y + h, x:x + w], 8, 24)[0] > 0 for x, y, w, h in boxes]
     alone = np.block([alone[i:i + 2] for i in range(0, 6, 2)])
-    assert (alone != np.block(grid)).sum() > 50
+    assert (alone != np.block(grid)).sum() > 30         # 41 wrong; more than 50 without local contrast
     bits, _, report = _read_banks(tmp_path, image, boxes, 8, 24)
     assert (bits != np.block(grid)).sum() <= 2 and report["banks_alike"] >= ALIKE
 
@@ -636,3 +637,54 @@ def test_banks_without_marks_are_doubted(tmp_path):
     except ValueError:
         return
     assert report["banks_alike"] < ALIKE or report["quality"] < POOR
+
+
+def _fading_photo(bits, faintest, noise, seed=1, pitch=14):
+    """Pads whose contrast falls from left to right, as under thinning glass or poor focus."""
+    rows, cols = bits.shape
+    image = np.full((rows * pitch, cols * pitch), 110.0)
+    for r, c in np.argwhere(bits):
+        x, y = int(c) * pitch + 3, int(r) * pitch + 3
+        level = 110 + 90 * float(np.linspace(1, faintest, cols)[c])
+        cv2.rectangle(image, (x, y), (x + 7, y + 7), level, -1)
+    image += np.random.default_rng(seed).normal(0, noise, image.shape)
+    image = np.clip(cv2.GaussianBlur(image, (0, 0), 0.8), 0, 255).astype(np.uint8)
+    return np.dstack([image] * 3)
+
+
+@pytest.mark.parametrize("faintest, noise", [(0.3, 3), (0.15, 1), (0.15, 6)])
+def test_reads_marks_that_fade_across_the_photo(faintest, noise):
+    # Without local contrast 538, 550 and 129 of these 1152 bits were wrong.
+    bits = _bits(24, 48, seed=3)
+    z = read_bits(_fading_photo(bits, faintest, noise), 24, 48)[0]
+    assert ((z > 0) == bits).all()
+
+
+def test_local_contrast_ignores_light_but_not_shape():
+    # Falsification: brightness and contrast of the photo change nothing, inverting it flips the sign.
+    marks = _fading_photo(_bits(12, 12, seed=5), 1, 0)
+    plain = _local_contrast(marks, 14)
+    dimmed = _local_contrast((marks * 0.5 + 60).astype(np.uint8), 14)
+    assert np.corrcoef(plain.ravel(), dimmed.ravel())[0, 1] > 0.98
+    assert np.corrcoef(plain.ravel(), _local_contrast(255 - marks, 14).ravel())[0, 1] < -0.98
+
+
+def test_local_contrast_does_not_turn_noise_into_marks():
+    # Adversarial: grain on an empty photo stays far weaker than a faint pad under the same grain.
+    empty = _fading_photo(np.zeros((12, 12), bool), 1, 3)
+    faint = _fading_photo(np.ones((12, 12), bool), 0.3, 3)
+    assert np.abs(_local_contrast(empty, 14)).max() < 1
+    assert _local_contrast(faint, 14)[:, -14:].max() > 1
+    assert not _local_contrast(np.full((50, 50, 3), 90, np.uint8), 14).any()
+
+
+def test_keeps_the_plain_read_unless_local_contrast_is_clearly_better():
+    # Adversarial: here local contrast alone settles half a cell off, with 508 bits wrong,
+    # at a quality just below that of the right read.
+    bits = _bits(32, 48, seed=12, share=0.2)
+    bits[::2] ^= True
+    photo = _uneven_photo(bits, 7 + np.arange(48) * 12, 7 + np.arange(32) * 14)
+    stack = _features(photo, 12)
+    plain = _find_grid(stack, 32, 48, 12)[0]
+    local = _find_grid(np.dstack([_local_contrast(photo, 12), stack]), 32, 48, 12)[0]
+    assert local < plain + LOCAL_GAIN
