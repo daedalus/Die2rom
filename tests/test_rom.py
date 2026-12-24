@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 import pytest
 
-from die2rom.rom import (CHIP_LAYOUTS, ODD, PAIR_LAYOUTS, UNSURE, myk82_words, parse_known,
+from die2rom.rom import (CHIP_LAYOUTS, N, ODD, PAIR_LAYOUTS, POOR, UNSURE, _check_halves, myk82_words, parse_known,
                          read_bits, read_pairs, read_rom, solve_layout, tms0980_words, tms1000_bytes, tms1400_bytes,
                          tms1700_bytes, verilog)
 
@@ -73,6 +73,50 @@ def test_damaged_cells_are_reported():
     assert doubt[wrong].mean() > 0.8 and doubt[clean].mean() < 0.02
 
 
+def test_flags_cells_half_under_dirt():
+    bits = _bits(32, 64, seed=14)
+    xs, ys = 8 + np.arange(64) * 12, 8 + np.arange(32) * 14
+    clean = _uneven_photo(bits, xs, ys)
+    photo = clean.copy()
+    dirty = np.zeros_like(bits)
+    for r, c in [(r, c) for r in range(3, 30, 6) for c in range(3, 60, 8)]:
+        dirty[r, c] = True
+        cv2.ellipse(photo, (int(xs[c]) - 4, int(ys[r])), (4, 6), 0, 0, 360, (15, 25, 30), -1)
+    doubts = []
+    for image in (photo, clean):
+        z, _, _, oddness, _ = read_bits(image, 32, 64)
+        doubts.append((np.abs(z) < UNSURE) | (oddness > ODD))
+        assert ((z > 0) == bits)[~dirty].all()
+    assert doubts[0][dirty].mean() > 0.9 and doubts[0][~dirty].mean() < 0.02
+    # Falsification: the same photo without dirt raises next to no doubt.
+    assert doubts[1].mean() < 0.02
+
+
+def test_doubts_cells_whose_halves_disagree():
+    bits, other = _bits(32, 64, seed=16), _bits(32, 64, seed=17)
+    rng = np.random.default_rng(18)
+
+    def cells(values):
+        raw = rng.normal(0, 0.3, (values.size, N, N, 5))
+        raw[values.ravel()] += 1
+        return raw
+
+    raw, z = cells(bits), np.where(bits, 1.0, -1.0)
+    # Falsification: halves that agree leave the confidence alone.
+    assert (_check_halves(raw, z) == z).all()
+    torn = np.zeros(bits.size, bool)
+    torn[::250] = True
+    split = raw.copy()
+    split[torn, :, N // 2:] = cells(~bits)[torn, :, N // 2:]
+    checked = _check_halves(split, z)
+    assert ((np.abs(checked).ravel() < UNSURE) == torn).all()
+    assert (np.sign(checked) == z).all()
+    # Adversarial: a side that shows another array altogether must not raise doubt.
+    split = raw.copy()
+    split[:, :, N // 2:] = cells(other)[:, :, N // 2:]
+    assert (_check_halves(split, z) == z).mean() > 0.98
+
+
 def test_rejects_bad_input(tmp_path):
     with pytest.raises(ValueError):
         read_bits(np.zeros((60, 60, 3), np.uint8), 32, 64)
@@ -91,6 +135,71 @@ def test_known_gap_helps_when_half_the_columns_are_blank():
     z, xs, *_ = read_bits(_photo(bits), 32, 64, column_gap=(16, 8))
     assert ((z > 0) == bits).all()
     assert (np.nonzero(np.diff(xs) > 14)[0] == [7, 23, 39, 55]).all()
+
+
+def _uneven_photo(bits, xs, ys, wired=False, noise=12, seed=1):
+    """Draw _photo's pads at given places; wired rows have a wire above or below in turn."""
+    rng = np.random.default_rng(seed)
+    image = np.full((int(ys[-1]) + 8, int(xs[-1]) + 6, 3), (60, 120, 150), float)
+    if wired:
+        for r, y in enumerate(ys):
+            side = -5 if r % 2 else 5
+            cv2.line(image, (0, int(y) + side), (image.shape[1], int(y) + side), (150, 30, 60), 3)
+    for r, c in np.argwhere(bits):
+        x, y = int(xs[c]), int(ys[r])
+        cv2.rectangle(image, (x - 4, y - 4), (x + 4, y + 4), (20, 40, 60), -1)
+        cv2.rectangle(image, (x - 3, y - 3), (x + 3, y + 3), (110, 190, 240), -1)
+    image += rng.normal(0, noise, image.shape)
+    return np.clip(cv2.GaussianBlur(image, (0, 0), 0.8), 0, 255).astype(np.uint8)
+
+
+@pytest.mark.parametrize("turned", [False, True])
+def test_regression_alternate_rows_hide_the_bits(turned):
+    # As on the TI TMS0119, where the read sorted rows, not bits.
+    bits = _bits(32, 48, seed=11)
+    photo = _uneven_photo(bits, 7 + np.arange(48) * 12, 7 + np.arange(32) * 14, wired=True)
+    if turned:
+        bits, photo = bits.T, photo.transpose(1, 0, 2)
+    z, *_ = read_bits(photo, *bits.shape)
+    assert ((z > 0) == bits).all()
+
+
+def test_reports_poor_quality_without_marks(tmp_path):
+    # Falsification: with no marks at all, a read can only show the wires.
+    ys = 7 + np.arange(32) * 14
+    for name, bits in (("empty", np.zeros((32, 48), bool)), ("marked", _bits(32, 48, seed=11))):
+        cv2.imwrite(str(tmp_path / f"{name}.png"),
+                    _uneven_photo(bits, 7 + np.arange(48) * 12, ys, wired=True))
+        *_, report = read_rom(tmp_path / f"{name}.png", tmp_path / name, 32, 48)
+        assert (report["quality"] < POOR) == (name == "empty")
+
+
+def test_real_alternate_rows_are_kept():
+    # Adversarial: rows that really are mostly full and mostly empty in turn.
+    bits = _bits(32, 48, seed=12, share=0.2)
+    bits[::2] ^= True
+    photo = _uneven_photo(bits, 7 + np.arange(48) * 12, 7 + np.arange(32) * 14)
+    z, *_ = read_bits(photo, 32, 48)
+    assert min(((z > 0) != bits).sum(), ((z > 0) == bits).sum()) == 0
+
+
+@pytest.mark.parametrize("change", ["pairs", "wide gaps", "strap", "gap in the middle"])
+def test_reads_uneven_grids(change):
+    bits = _bits(32, 64, seed=13)
+    i, j = np.arange(64), np.arange(32)
+    xs, ys = 8 + i * 12, 8 + j * 14
+    if change == "pairs":                         # HP-35: 27 and 48 px in turn
+        xs = 8 + i // 2 * 28 + i % 2 * 10
+    elif change == "wide gaps":                   # 1986VE91T: 4.5 extra columns every 16
+        xs = xs + (i + 8) // 16 * 54
+    elif change == "strap":                       # HP-35: one extra line between the rows
+        ys = ys + j // 16 * 13
+    else:                                         # TMS0119: both, in pairs of rows
+        xs, ys = xs + i // 32 * 17, 8 + j // 2 * 30 + j % 2 * 11
+    z, found_x, found_y, _, missed = read_bits(_uneven_photo(bits, xs, ys), 32, 64)
+    assert ((z > 0) == bits).all() and missed == []
+    # No line may sit nearer to its neighbour's place than to its own.
+    assert np.abs(found_x - xs).max() < 5 and np.abs(found_y - ys).max() < 5.5
 
 
 def test_tms1000_layout():

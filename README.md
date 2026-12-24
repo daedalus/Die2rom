@@ -65,12 +65,14 @@ python -m die2rom.rom die.jpg --box 3118 3221 2652 1554 --rows 64 --cols 128 --l
 
 You supply the box around the array, cut to within about a cell, and the number of rows and columns
 of bits. Ground lines between the bits are not counted. The reader places the grid, sorts the cells
-into marked and blank without any examples, and lists the cells it is unsure of.
+into marked and blank without any examples, and lists the cells it is unsure of. Lines may sit in
+pairs or have wide gaps between groups, and alternate rows or columns may look different.
 
 - `rom.v`: synchronous Verilog ROM; `rom.bin`: the same contents as bytes
 - `rom_bits.txt`: the bits as they lie on the die, 1 for a mark
 - `rom_overlay.png`: what was read; cyan is a mark, black a blank, magenta uncertain. **Always check it.**
-- `rom.json`: grid positions and the uncertain cells
+- `rom.json`: grid positions, the uncertain cells and `quality` (good reads are near 0.5 or above; below
+  0.3 the tool warns that the bits may show the wiring, not the marks)
 
 `--layout raw` (default) gives one word per physical row. These give words in address order:
 
@@ -127,6 +129,18 @@ read from photos too:
 
 Two bits of the MYK-82 dump are taken as errors in the dump, because both photos show the opposite.
 
+Uneven arrays, with the reader before and after it learned about them. The settings were chosen on these
+three photos, so expect less on a new chip:
+
+| Chip | Photo | Wrong bits before | Now | Not listed as uncertain | Checked against |
+|---|---|---|---|---|---|
+| HP-35 ROM 1818-0006 | [Peter Monta](http://www.pmonta.com/calculators/hp-35/chips/index.html) | 8 of 2560 | 0 | 0 | his listing |
+| TI TMS0119 | [ZeptoBars](https://zeptobars.com/en/read/Ti-TMS0119-single-chip-calculator-Texas-Instruments-1971-TI-2500) | 1728 of 3520 | 18 | 3 | a read checked by eye |
+| Milandr 1986VE91T | [ZeptoBars](https://zeptobars.com/en/read/MDR32F9Q2I-1986VE91T-whats-inside-russian-arm) | 2687 of 8192 | 76 | 41 | a corrected read |
+
+Many of the wrong Milandr cells look clean and empty in the photo, so doubt cannot be raised. All three reads
+warn about marks in a gap; on these chips that is a strap with contacts of its own.
+
 Another 57 reads of TI chips, two of them of one Battleship die, now have the SHA-1 of a MAME dump:
 
 - 5 were exact as read. The rest needed 1 to 30 bits changed, 339 of 761,856 bits (0.04%) in all.
@@ -152,6 +166,7 @@ wrong order. On the 9 bit chips, look for `0x080` to `0x08F` followed by `0x100`
 Limits: apart from TI chips, only one NEC uCOM-4, the MYK-82 and the CIC 3195A have been read. The bit
 orders of the uCOM-4 and the 3195A are not known here.
 The orders of the TMS1500, TP0320 and TP0456 are not known either, so only their raw bits can be read.
+Rows that are nearly all full and all empty in turn look like wiring and can be misread.
 The uncertain list misses more errors when a photo is badly damaged or the grid is wrong. A photo
 cannot show the contents of an EPROM or flash memory, which hold charge, not shapes.
 

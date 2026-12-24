@@ -15,6 +15,21 @@ PATTERNS = 30          # leading appearance patterns used to tell cells apart
 UNSURE = 0.4           # |confidence| below this is reported; clean cells sit near 1
 ODD = 4.0              # a cell this many times less typical than the median is suspect
 DRIFT = 0.35           # cells may drift this far, in cells, from an even grid
+GAP_STEP = 0.15        # extra column and row gaps are tried in steps of this many cells
+MAX_GAP = 5.1          # and are at most this wide
+GAP_SHARE = 0.5        # all gaps together stay below this share of the cells' own width
+KEEP = 6               # best spacings that are tried again in finer steps
+TWINS = np.arange(-7, 8) * 0.05  # how far every second line may sit from midway, in cells
+TWIN_COST = 0.05       # what such pairs have to earn, in standard deviations of the profile
+CLEAN = 0.4            # spread below which lines read apart are believed
+POOR = 0.3             # quality below which a read is doubtful as a whole
+GOOD = 0.5             # quality from which alternate lines need not be read apart
+APART_GAIN = 0.1       # how much better reading them apart has to be
+HALF_LIMIT = 0.01      # a half that reads more of all cells differently proves nothing
+HALF_SURE = 0.1        # confidence left to a cell that one of its halves contradicts
+WIDE = 1.4             # a gap of this many pitches could hide a line
+SIDE_MISSED = 0.2      # what marks just past a side take off a grid's quality
+GAP_MISSED = 0.1       # the same for marks in a gap, where a strap may have contacts of its own
 MAX_CELL = 24          # px; photos with larger cells are reduced first
 PAIR_CELL = 14         # px per column; photos of shared contacts are reduced to this first
 MAX_SLOPE = 0.03       # px per px; how far a photo of shared contacts may be tilted
@@ -225,10 +240,16 @@ def solve_layout(bits, known, word_bits=WORD_BITS):
     return found
 
 
+def _gap_steps(n, group, k):
+    """How many extra gaps lie before each of n lines."""
+    steps = (np.arange(n) + k) // group
+    return steps - steps[0]
+
+
 def _place(profile, n, gap=None):
     """Place n cells on a 1-D profile: an even pitch, plus an optional extra gap every
-    2^k cells (ground lines), then a small smooth drift. gap = (every, first)
-    fixes where the extra gaps are. Returns positions."""
+    2^k cells (ground lines), lines that may sit in pairs, then a small smooth drift.
+    gap = (every, first) fixes where the extra gaps are. Returns positions."""
     length = len(profile)
     p = (profile - profile.mean()) / max(float(profile.std()), 1e-9)
     padded = np.r_[p, p[-1]]           # rounding may step one past the end
@@ -236,31 +257,45 @@ def _place(profile, n, gap=None):
     i = np.arange(n)
     starts = np.arange(0, 1.3 * mean, mean / 8)
     best = (-np.inf, None)
-    groups = [(n, 0)] + [(2 ** e, k) for e in range(2, 12) if 2 ** e < n for k in range(2 ** e)]
-    if gap:
-        groups = [(gap[0], gap[0] - gap[1])]
-    for group, k in groups:
-        steps = (i + k) // group
-        steps = steps - steps[0]
-        for extra in (np.arange(0.15, 1.6, 0.15) if steps[-1] else [0.0]):
-            pitch = length / (n + extra * steps[-1])
-            pitches = np.arange(pitch * (1 - 1.6 / n), pitch * (1 + 0.6 / n), 0.15 * mean / n)
-            base = np.outer(pitches, i + extra * steps)
-            x = (base[None] + starts[:, None, None]).reshape(-1, n)
-            x = x[x[:, -1] <= length - 1]
-            if not len(x):
-                continue
-            value = padded[(x + 0.5).astype(np.int32)].mean(axis=1)
-            # Leaving out a strong line just past either end counts against the fit.
-            for beyond in (2 * x[:, 0] - x[:, 1], 2 * x[:, -1] - x[:, -2]):
-                inside = (beyond >= 0) & (beyond <= length - 1)
-                left_out = padded[(beyond.clip(0, length - 1) + 0.5).astype(np.int32)]
-                value -= np.where(inside, left_out.clip(0), 0) / n
-            j = int(value.argmax())
-            # An extra gap has to earn its place, but by less than one missed line costs.
-            total = value[j] - (0.3 / n if steps[-1] else 0)
-            if total > best[0]:
-                best = (total, x[j])
+
+    def fit(steps, extra, twin=0.0):
+        """Best pitch and start for one spacing: (value, positions)."""
+        pitch = length / (n + extra * steps[-1])
+        pitches = np.arange(pitch * (1 - 1.6 / n), pitch * (1 + 0.6 / n), 0.15 * mean / n)
+        base = np.outer(pitches, i + extra * steps + twin * (i % 2))
+        x = (base[None] + starts[:, None, None]).reshape(-1, n)
+        x = x[x[:, -1] <= length - 1]
+        if not len(x):
+            return -np.inf, None
+        value = padded[(x + 0.5).astype(np.int32)].mean(axis=1)
+        # Leaving out a strong line just past either end counts against the fit.
+        for beyond in (2 * x[:, 0] - x[:, 1], 2 * x[:, -1] - x[:, -2]):
+            inside = (beyond >= 0) & (beyond <= length - 1)
+            left_out = padded[(beyond.clip(0, length - 1) + 0.5).astype(np.int32)]
+            value -= np.where(inside, left_out.clip(0), 0) / n
+        j = int(value.argmax())
+        # An extra gap has to earn its place, but by less than one missed line costs.
+        return value[j] - (0.3 / n if steps[-1] else 0) - (TWIN_COST if twin else 0), x[j]
+
+    # Try where gaps may sit in coarse steps, then the best few in fine ones.
+    found = [(*fit(np.zeros(n), 0.0), n, 0, 0.0)]
+    sizes = [gap[0]] if gap else [2 ** e for e in range(2, 12) if 2 ** e < n]
+    for group in sizes:
+        for k in [gap[0] - gap[1]] if gap else range(0, group, max(1, group // 8)):
+            for extra in np.arange(GAP_STEP, MAX_GAP, GAP_STEP):
+                steps = _gap_steps(n, group, k)
+                if 0 < extra * steps[-1] <= GAP_SHARE * n:
+                    found.append((*fit(steps, extra), group, k, extra))
+    if gap and len(found) > 1:
+        found = found[1:]
+    found.sort(key=lambda f: -f[0])
+    for value, x, group, k, extra in found[:KEEP]:
+        reach = 0 if gap else group // 8
+        for near in range(max(0, k - reach), min(group, k + reach + 1)) if extra else [k]:
+            steps = _gap_steps(n, group, near)
+            best = max(best, fit(steps, extra), key=lambda f: f[0])
+        for twin in TWINS:
+            best = max(best, fit(_gap_steps(n, group, k), extra, twin), key=lambda f: f[0])
     if best[1] is None:
         raise ValueError("could not fit that many rows or columns; check --rows, --cols, --box")
     x = best[1].round().astype(int)
@@ -334,6 +369,13 @@ def _two_means(values):
     return member
 
 
+def _quality(z):
+    """High where cells separate cleanly and every row and column holds both kinds."""
+    spread = np.sqrt(((np.abs(z) - 1) ** 2).mean())
+    bounded = np.clip(z, -1, 1)
+    return float(min(bounded.std(axis=axis).mean() for axis in (0, 1)) - spread)
+
+
 def _classify(raw, shape, start=None):
     """Split the cells of a grid of this shape in two by their patches, without examples.
 
@@ -349,7 +391,7 @@ def _classify(raw, shape, start=None):
     _, axes = np.linalg.eigh(np.cov(normal.T))
     axes = axes[:, -PATTERNS:]
     x = normal @ axes
-    best = None
+    found = []
     seeds = (middle, x[:, -1], x[:, -2]) if start is None else (start,)
     for seed in seeds:
         member = _two_means(seed)
@@ -373,22 +415,101 @@ def _classify(raw, shape, start=None):
             continue
         spread = float(np.sqrt((z[member].var() * member.sum()
                                 + z[~member].var() * (~member).sum()) / len(z)))
-        if best is None or spread < best[0]:
-            sign = 1 if member.mean() < 0.5 else -1        # take marks to be the minority
-
-            def score(patches, w=axes @ weights, g=sign * gain, c=center):
-                return g * ((patches.reshape(len(patches), -1) - mean) / scale @ w - c)
-
-            best = (spread, sign * z.reshape(shape), score, member)
-    if best is None:
+        found.append((spread, member, z, weights, gain, center))
+    if not found:
         return None
+
+    # The cleanest split wins, unless it mostly tells some rows or columns from others.
+    rated = [_quality(split[2].reshape(shape)) for split in found]
+    enough = max(rated) - APART_GAIN
+    spread, member, z, weights, gain, center = min(
+        (split for split, quality in zip(found, rated) if quality >= enough), key=lambda split: split[0])
+    sign = 1 if member.mean() < 0.5 else -1        # take marks to be the minority
+    weights, gain = axes @ weights, sign * gain
+
+    def score(patches):
+        return gain * ((patches.reshape(len(patches), -1) - mean) / scale @ weights - center)
+
     oddness = np.empty(len(x))
-    for kind in (best[3], ~best[3]):
+    for kind in (member, ~member):
         away = ((x[kind] - np.median(x[kind], axis=0)) ** 2
                 / (np.median(np.abs(x[kind] - np.median(x[kind], axis=0)), axis=0) ** 2 + 1e-9))
         oddness[kind] = np.sqrt(away.mean(axis=1))
         oddness[kind] /= np.median(oddness[kind])
-    return (*best[:3], oddness.reshape(shape))
+    return spread, sign * z.reshape(shape), score, oddness.reshape(shape)
+
+
+def _classify_apart(raw, shape, axis, start=None):
+    """_classify every second row (axis 0) or column (axis 1) by itself, or None."""
+    index = np.indices(shape)[axis].ravel()
+    halves, looks = [], []
+    for k in (0, 1):
+        cells = raw[index % 2 == k]
+        half = list(shape)
+        half[axis] = len(range(k, shape[axis], 2))
+        found = _classify(cells, half, None if start is None else start[index % 2 == k])
+        if found is None or found[0] > CLEAN:
+            return None
+        member = found[1].ravel() > 0
+        halves.append(found)
+        looks.append(cells[member].mean(axis=0) - cells[~member].mean(axis=0))
+
+    # A mark changes a cell alike in both sets, perhaps mirrored; the rarer kind is the mark.
+    likeness = [(looks[0] * other).sum() for other in (looks[1], np.flip(looks[1], axis))]
+    signs = np.array([1.0, -1.0 if max(likeness, key=abs) < 0 else 1.0])
+    z, oddness = np.empty(len(raw)), np.empty(len(raw))
+    for k, found in enumerate(halves):
+        z[index % 2 == k], oddness[index % 2 == k] = signs[k] * found[1].ravel(), found[3].ravel()
+    if (z > 0).mean() > 0.5:
+        z, signs = -z, -signs
+
+    def score(patches, line):
+        both = [sign * found[2](patches) for sign, found in zip(signs, halves)]
+        return np.where(line[axis] % 2, both[1], both[0])
+
+    return max(found[0] for found in halves), z.reshape(shape), score, oddness.reshape(shape)
+
+
+def _classify_lines(raw, shape, start=None):
+    """_classify, but sorting alternate rows or columns apart if that is much cleaner.
+
+    Where every second line has other wiring or mirrored cells, that difference can
+    outdo the marks. score takes the row and column of each patch as well.
+    """
+    whole = _classify(raw, shape, start)
+    if whole is None:
+        return None
+    spread, z, score, oddness = whole
+    best = (spread, z, lambda patches, line: score(patches), oddness)
+    quality = _quality(z)
+    if quality > GOOD:
+        return best
+    for axis in (0, 1):
+        found = _classify_apart(raw, shape, axis, start)
+        if found and _quality(found[1]) > quality + APART_GAIN:
+            best, quality = found, _quality(found[1])
+    return best
+
+
+def _check_halves(raw, z):
+    """Lower the confidence of cells that look different when only half of them is read.
+
+    Dirt or a crack often covers one side of a cell, and the whole can still look clear.
+    """
+    middle, sign = N // 2, np.where(z > 0, 1, -1)
+    agree = np.abs(z)
+    for half in (np.s_[:, :middle + 1], np.s_[:, middle:],
+                 np.s_[:, :, :middle + 1], np.s_[:, :, middle:]):
+        found = _classify_lines(raw[half], z.shape, z.ravel())
+        if found is None:
+            continue
+        other = found[1] * sign
+        if other.mean() < 0:
+            other = -other
+        # A half that sorts many cells differently shows something else than the marks.
+        if (other < 0).mean() < HALF_LIMIT:
+            agree = np.minimum(agree, other)
+    return np.where(agree < 0, sign * np.minimum(np.abs(z), HALF_SURE), z)
 
 
 def _refit(score, stack, xs, ys, cell, axis, gap=None):
@@ -397,7 +518,11 @@ def _refit(score, stack, xs, ys, cell, axis, gap=None):
     n = len(ys) if axis == 0 else len(xs)
     points = (np.arange(8 * n) + 0.5) * along / (8 * n) - 0.5
     grid = (xs, points) if axis == 0 else (points, ys)
-    z = np.clip(score(_patches(stack, *grid, cell)), -1, 1).reshape(len(grid[1]), len(grid[0]))
+    # Rate each point as part of the line it is nearest to.
+    line = np.meshgrid(*(np.abs(np.subtract.outer(at, lines)).argmin(axis=1)
+                         for at, lines in ((grid[1], ys), (grid[0], xs))), indexing="ij")
+    line = [index.ravel() for index in line]
+    z = np.clip(score(_patches(stack, *grid, cell), line), -1, 1).reshape(len(grid[1]), len(grid[0]))
     other = 1 - axis
     profile = np.abs(z).mean(axis=other) * z.std(axis=other)
     return _fit(np.interp(np.arange(along), points, profile), n, gap)
@@ -409,14 +534,22 @@ def _missed(score, stack, xs, ys, cell, share):
     for lines, axis, names in ((xs, 1, ("left", "right", "a column gap")),
                                (ys, 0, ("top", "bottom", "a row gap"))):
         gaps = np.diff(lines)
-        wide = np.nonzero(gaps > 1.5 * np.median(gaps))[0]
-        spots = [(names[0], 2 * lines[0] - lines[1]), (names[1], 2 * lines[-1] - lines[-2])]
-        spots += [(names[2], (lines[i] + lines[i + 1]) / 2) for i in wide]
-        for name, line in spots:
-            for at in (line - 0.2 * cell, line, line + 0.2 * cell):
+        pitch = np.median(gaps)
+        # Lines may sit in pairs, so the next gap is like the one before last.
+        spots = [(names[0], lines[0] - min(gaps[1], WIDE * pitch), -1),
+                 (names[1], lines[-1] + min(gaps[-2], WIDE * pitch), len(lines))]
+        # A wide gap may hide one line or several.
+        for i in np.nonzero(gaps > WIDE * pitch)[0]:
+            count = max(1, round(gaps[i] / pitch) - 1)
+            spots += [(names[2], lines[i] + gaps[i] * (j + 1) / (count + 1), i + j + 1)
+                      for j in range(count)]
+        for name, place, index in spots:
+            for at in (place - 0.2 * cell, place, place + 0.2 * cell):
                 if not 0.25 * cell <= at <= stack.shape[axis] - 1 - 0.25 * cell:
                     continue
-                z = score(_patches(stack, *((xs, [at]) if axis == 0 else ([at], ys)), cell))
+                patches = _patches(stack, *((xs, [at]) if axis == 0 else ([at], ys)), cell)
+                along = np.arange(len(patches))
+                z = score(patches, (index, along) if axis == 0 else (along, index))
                 # Ground lines have a few contacts of their own, so ask for half the usual share.
                 if (z > UNSURE).mean() >= 0.5 * share and name not in found:
                     found.append(name)
@@ -462,10 +595,10 @@ def read_bits(image, rows, cols, column_gap=None):
         for xs in distinct([np.maximum(band, 0).mean(axis=0), np.maximum(-band, 0).mean(axis=0),
                             -np.abs(np.gradient(band, axis=1)).mean(axis=0),
                             band.std(axis=0), odd[near].mean(axis=0)], cols, column_gap):
-            result = _classify(_patches(stack, xs, ys, cell), (rows, cols))
+            result = _classify_lines(_patches(stack, xs, ys, cell), (rows, cols))
             if result:
-                tries.append((result[0], result[2], xs, ys))
-    tries.sort(key=lambda t: t[0])
+                tries.append((_quality(result[1]), result[2], xs, ys))
+    tries.sort(key=lambda t: -t[0])
     best = None
     for _, score, xs, ys in tries[:3]:
         for _ in range(3):
@@ -473,21 +606,21 @@ def read_bits(image, rows, cols, column_gap=None):
             new_ys = _refit(score, stack, new_xs, ys, cell, 0)
             moved = max(np.abs(new_xs - xs).max(), np.abs(new_ys - ys).max())
             xs, ys = new_xs, new_ys
-            result = _classify(_patches(stack, xs, ys, cell), (rows, cols))
+            result = _classify_lines(_patches(stack, xs, ys, cell), (rows, cols))
             if result is None:
                 break
             spread, z, score, oddness = result
-            bounded = np.clip(z, -1, 1)
-            quality = (bounded.std(axis=0).mean() + bounded.std(axis=1).mean()) / 2 - spread
+            quality = _quality(z)
             missed = _missed(score, stack, xs, ys, cell, (z > 0).mean())
-            quality -= 0.2 * len(missed)
+            quality -= sum(GAP_MISSED if "gap" in place else SIDE_MISSED for place in missed)
             if best is None or quality > best[0]:
                 best = (quality, z, xs, ys, oddness, missed)
             if moved < 0.15 * cell:
                 break
     if best is None:
         raise ValueError("the cells do not fall into two kinds; is the box right?")
-    return best[1:]
+    _, z, xs, ys, oddness, missed = best
+    return _check_halves(_patches(stack, xs, ys, cell), z), xs, ys, oddness, missed
 
 
 def _slope(response, limit=MAX_SLOPE):
@@ -786,6 +919,7 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
         "layout": layout, "pairs": pairs, "mark_reads_as": 0 if invert else 1,
         "share_of_marks": round(float((z > 0).mean()), 4),
         "marks_missed": missed,
+        "quality": round(_quality(z), 2),
         "blank_columns": int(blank.sum()),
         "blank_edge": bool(blank[0] or blank[-1]),
         "uncertain_count": len(unsure),
@@ -840,6 +974,9 @@ def main():
     if report["marks_missed"]:
         print(f"warning: the grid leaves out marks ({', '.join(report['marks_missed'])}); "
               "check --rows, --cols and --box")
+    if report["quality"] < POOR:
+        print("warning: the cells do not split cleanly in every row and column, so the bits may show "
+              "the wiring and not the marks")
     if report["blank_columns"] > 0.1 * args.cols and not (args.column_gap or args.pairs):
         print("warning: many columns are nearly blank, so the ground lines may be misplaced and "
               "whole columns shifted; set --column-gap if you know the layout")
