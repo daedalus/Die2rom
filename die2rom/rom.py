@@ -56,6 +56,8 @@ VOTE_MARK = 0.3        # vote (-1 blank, 1 mark) from which a cell read as blank
 VOTE_DOUBT = 0.2       # and from which it is at least uncertain
 CENTER = 1             # spots around the middle that show a mark whose edges look unusual
 CENTER_SURE = 0.9      # a blank more certain than this is not doubted for its middle
+LONE = 0.1             # fewer lone cells than this: the grid lies between the cells
+LONE_AGAIN = 0.2       # share of them that shows a grid moved by half a cell to be right
 HIDES = 2.5            # a gap of this many pitches has room for a strap and a line
 LINE_COST = 0.05       # quality that a line moved into such a gap may cost
 WIDE = 1.4             # a gap of this many pitches could hide a line
@@ -104,7 +106,11 @@ _UCOM4_PAGES = (14, 15, 13, 12, 10, 11, 9, 8, 6, 7, 5, 4, 2, 3, 1, 0)
 
 
 # Where the ground lines sit, as in --column-gap.
-LAYOUT_GAPS = {"tms1000": (16, 8), "tms1000c": (16, 8), "dmg": (8, 8)}
+LAYOUT_GAPS = {"tms1000": (16, 8), "tms1000c": (16, 8), "dmg": (8, 8), "mcs6530": (16, 8)}
+# The same for rows, as in --row-gap.
+LAYOUT_ROW_GAPS = {"tms0800": (5, 5)}
+# Strap columns of the TMC0430, one after every 24 bits and one amid the last 24.
+TMC0430_STRAPS = (*range(24, 375, 25), 387)
 # TMS1000 code: pages of 64 bytes, of which 0x10-0x1F load a page and 0x80 up branch or call.
 CODE_LAYOUTS = ("tms1000", "tms1000c", "tms1400")
 PAGE_BYTES = 64
@@ -256,13 +262,50 @@ def z8611_bytes(bits):
     return sum(bits[row, 32 * b + (col ^ (30 if b < 4 else 1))].astype(np.uint8) << b for b in range(8))
 
 
+def mcs6530_bytes(bits):
+    """Reorder a MOS 6530 array (128 x 64) into bytes."""
+    _need("mcs6530", bits.shape == (128, 64), "128 rows and 64 columns")
+    address = np.arange(1024)
+    # Each data bit has 16 rows, bit 0 at the top; their lower 8 run backwards.
+    row = _page_column(address >> 6)
+    return sum(bits[16 * b + row, address & 63].astype(np.uint8) << b for b in range(8))
+
+
+def kr3600_words(bits):
+    """Reorder an SMC KR3600 keyboard encoder (36 x 100) into 10 bit words, one per key and mode."""
+    _need("kr3600", bits.shape == (36, 100), "36 rows and 100 columns")
+    address = np.arange(360)
+    return _gather(bits, address // 10, address % 10, 10, 10)
+
+
+def tms0800_words(bits):
+    """Reorder a TI TMS0801 or TMS0855 calculator array (55 x 64) into 11 bit words."""
+    _need("tms0800", bits.shape == (55, 64), "55 rows and 64 columns")
+    address = np.arange(320)
+    page, col = address >> 6, 63 - (address & 63)
+    # Each bit has five rows, one per page, the top bit first; every other bit counts them backwards.
+    return sum(bits[5 * k + (page if k % 2 else 4 - page), col].astype(np.uint16) << (10 - k) for k in range(11))
+
+
+def tmc0430_bytes(bits):
+    """Reorder a TI TMC0430 GROM (128 x 400, straps counted as columns) into bytes."""
+    _need("tmc0430", bits.shape == (128, 400), "128 rows and 400 columns, straps included")
+    bits = np.delete(bits, TMC0430_STRAPS, axis=1)
+    # Rows, columns, the three pages of 2048 and the data bits all run backwards.
+    address = np.arange(6144)
+    row, col = 127 - (address & 127), 383 - (address >> 7)
+    return sum(bits[row, col - 48 * b].astype(np.uint8) << b for b in range(8))
+
+
 # Known chip orders: how to reorder the bits, and the word width.
 CHIP_LAYOUTS = {"tms1000": (tms1000_bytes, 8), "tms1000c": (tms1000c_bytes, 8),
                 "tms1400": (tms1400_bytes, 8), "tms1700": (tms1700_bytes, 8),
                 "tms0980": (tms0980_words, 9), "myk82": (myk82_words, 32),
                 "ucom4": (ucom4_bytes, 8), "d8041": (d8041_bytes, 8), "dmg": (dmg_bytes, 8),
                 "msp430": (msp430_bytes, 8), "mk51": (mk51_words, 22), "hp35": (hp35_words, 10),
-                "z8611": (z8611_bytes, 8)}
+                "z8611": (z8611_bytes, 8), "mcs6530": (mcs6530_bytes, 8),
+                "kr3600": (kr3600_words, 10), "tms0800": (tms0800_words, 11),
+                "tmc0430": (tmc0430_bytes, 8)}
 PAIR_LAYOUTS = ("myk82",)  # chips whose contacts each serve two bits
 
 
@@ -950,7 +993,44 @@ def _close_gap(stack, best, cell):
     return best
 
 
-def _find_grid(stack, rows, cols, cell, column_gap=None):
+def _lone(marks, axis):
+    """Share of runs along an axis that are one cell long, for marks or blanks, whichever has fewer."""
+    lines = marks if axis else marks.T
+    shares = []
+    for kind in (lines, ~lines):
+        starts = kind[:, 1:-1] & ~kind[:, :-2]
+        shares.append((starts & ~kind[:, 2:]).sum() / max(1, starts.sum()))
+    return min(shares)
+
+
+def _step_half(stack, best, cell):
+    """Move the grid by half a cell where it lies on the edges between cells.
+
+    There every mark darkens two cells, so hardly any run of blanks is one cell long.
+    """
+    _, z, xs, ys, _, _ = best
+    for axis, lines in ((1, xs), (0, ys)):
+        if _lone(z > 0, axis) >= LONE:
+            continue
+        found = []
+        half = np.median(np.diff(lines)) / 2
+        for moved in (lines - half, lines + half):
+            if moved[0] < 0 or moved[-1] > stack.shape[axis] - 1:
+                continue
+            new_xs, new_ys = (moved, ys) if axis else (xs, moved)
+            result = _classify_lines(_patches(stack, new_xs, new_ys, cell), z.shape)
+            if result is None or _lone(result[1] > 0, axis) < LONE_AGAIN:
+                continue
+            left = _missed(result[2], stack, new_xs, new_ys, cell, (result[1] > 0).mean())
+            found.append((len(left), -_quality(result[1]), result[1], new_xs, new_ys, result[3], left))
+        if found:
+            # The right one of the two leaves no line of marks out.
+            _, quality, *rest = min(found, key=lambda one: one[:2])
+            return -quality, *rest
+    return best
+
+
+def _find_grid(stack, rows, cols, cell, column_gap=None, row_gap=None):
     """Return (quality, confidence, column x, row y, oddness, missed) of the best grid, or None."""
     h, w = stack.shape[:2]
     contrast, odd = stack[..., -1], stack[..., -2]
@@ -965,7 +1045,7 @@ def _find_grid(stack, rows, cols, cell, column_gap=None):
 
     tries = []
     for ys in distinct([np.maximum(contrast, 0).std(axis=1), np.maximum(-contrast, 0).std(axis=1),
-                        contrast.std(axis=1), odd.mean(axis=1)], rows):
+                        contrast.std(axis=1), odd.mean(axis=1)], rows, row_gap):
         reach = int(0.2 * cell)
         near = np.unique(np.clip(ys.astype(int)[:, None] + np.arange(-reach, reach + 1), 0, h - 1))
         band = contrast[near]
@@ -980,7 +1060,7 @@ def _find_grid(stack, rows, cols, cell, column_gap=None):
     for _, score, xs, ys in tries[:3]:
         for _ in range(3):
             new_xs = _refit(score, stack, xs, ys, cell, 1, column_gap)
-            new_ys = _refit(score, stack, new_xs, ys, cell, 0)
+            new_ys = _refit(score, stack, new_xs, ys, cell, 0, row_gap)
             moved = max(np.abs(new_xs - xs).max(), np.abs(new_ys - ys).max())
             xs, ys = new_xs, new_ys
             result = _classify_lines(_patches(stack, xs, ys, cell), (rows, cols))
@@ -997,7 +1077,7 @@ def _find_grid(stack, rows, cols, cell, column_gap=None):
     return best
 
 
-def read_bits(image, rows, cols, column_gap=None):
+def read_bits(image, rows, cols, column_gap=None, row_gap=None):
     """Read a rows x cols array filling the image.
 
     Returns (confidence, column x, row y, oddness, missed); confidence > 0 means a
@@ -1007,28 +1087,29 @@ def read_bits(image, rows, cols, column_gap=None):
     """
     if min(rows, cols) < 4:
         raise ValueError("at least 4 rows and 4 columns are needed")
-    if column_gap and not 1 <= column_gap[1] <= column_gap[0]:
-        raise ValueError("--column-gap needs 1 <= FIRST <= EVERY")
+    for name, gap in (("--column-gap", column_gap), ("--row-gap", row_gap)):
+        if gap and not 1 <= gap[1] <= gap[0]:
+            raise ValueError(f"{name} needs 1 <= FIRST <= EVERY")
     h, w = image.shape[:2]
     cell = min(w / cols, h / rows)
     if cell > MAX_CELL:
         factor = MAX_CELL / cell
         small = cv2.resize(image, None, fx=factor, fy=factor, interpolation=cv2.INTER_AREA)
-        z, xs, ys, odd, missed = read_bits(small, rows, cols, column_gap)
+        z, xs, ys, odd, missed = read_bits(small, rows, cols, column_gap, row_gap)
         return z, (xs + 0.5) / factor - 0.5, (ys + 0.5) / factor - 0.5, odd, missed
     stack = _features(image, cell)
-    best = _find_grid(stack, rows, cols, cell, column_gap)
+    best = _find_grid(stack, rows, cols, cell, column_gap, row_gap)
 
     # Local contrast brings out marks that fade, but can also make a grid half a cell off
     # look clean, so it has to be clearly better.
     if best is None or best[0] < CLEAR:
         sharper = _by_plane(np.dstack([_local_contrast(image, cell), stack]))
-        found = _find_grid(sharper, rows, cols, cell, column_gap)
+        found = _find_grid(sharper, rows, cols, cell, column_gap, row_gap)
         if found and (best is None or found[0] > best[0] + LOCAL_GAIN):
             best, stack = found, sharper
     if best is None:
         raise ValueError("the cells do not fall into two kinds; is the box right?")
-    _, z, xs, ys, oddness, missed = _close_gap(stack, best, cell)
+    _, z, xs, ys, oddness, missed = _step_half(stack, _close_gap(stack, best, cell), cell)
     raw = _patches(stack, xs, ys, cell)
     return _check_halves(raw, _outvote_dirt(raw, _relearn(raw, z))), xs, ys, oddness, missed
 
@@ -1460,7 +1541,7 @@ def _read_pooled(crops, found, rows, cols, across):
     return [(z[place], *grid, oddness[place], missed) for place, grid in zip(places, grids)]
 
 
-def read_banks(image, boxes, rows, cols, column_gap=None, pairs=False, sides=False):
+def read_banks(image, boxes, rows, cols, column_gap=None, pairs=False, sides=False, row_gap=None):
     """Read banks of rows x cols bits each and join them as they lie on the die.
 
     Returns the same as read_bits, with a position per cell, then the quality of each
@@ -1473,7 +1554,7 @@ def read_banks(image, boxes, rows, cols, column_gap=None, pairs=False, sides=Fal
     for i, crop in enumerate(crops):
         try:
             found.append(read_pairs(crop, rows, cols) if pairs else read_sides(crop, rows, cols) if sides else
-                         read_bits(crop, rows, cols, column_gap))
+                         read_bits(crop, rows, cols, column_gap, row_gap))
         except ValueError as error:
             raise ValueError(f"bank {i + 1}: {error}" if len(flat) > 1 else str(error)) from error
 
@@ -1558,7 +1639,7 @@ def flatten_banks(image, corners):
     return canvas, boxes
 
 
-def _read_also(image, box, xs, ys, path, place, column_gap, pairs):
+def _read_also(image, box, xs, ys, path, place, column_gap, pairs, row_gap=None):
     """Read another photo of the array: (confidence, oddness), NaN for cells it does not show.
 
     place is its own box or corners, or empty to line it up with the first photo.
@@ -1572,7 +1653,7 @@ def _read_also(image, box, xs, ys, path, place, column_gap, pairs):
     if place:
         other = flatten(other, place)
         z, _, _, oddness, _ = (read_pairs(other, len(ys), len(xs)) if pairs else
-                               read_bits(other, len(ys), len(xs), column_gap))
+                               read_bits(other, len(ys), len(xs), column_gap, row_gap))
         return z, oddness
     matrix = combine.align(image, other)
     if matrix is None:
@@ -1627,7 +1708,7 @@ def _overlay(image, z, doubt, xs, ys):
 
 def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="raw",
              column_gap=None, known=None, pairs=False, dump=None, corners=None, also=(), parity=None,
-             sides=False):
+             sides=False, row_gap=None):
     # Check the known words and the array size before the slow read.
     if layout == "solve" and not known:
         raise ValueError("--layout solve needs --known")
@@ -1660,22 +1741,23 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
         CHIP_LAYOUTS[layout][0](np.zeros((rows, cols), bool))
     if layout in PAIR_LAYOUTS and not pairs:
         raise ValueError(f"the {layout} layout needs --pairs")
-    if pairs and column_gap:
-        raise ValueError("--column-gap does not apply to --pairs, which finds gaps itself")
-    if sides and (pairs or also or column_gap):
-        raise ValueError("--sides does not work with --pairs, --also or --column-gap")
+    row_gap = row_gap or LAYOUT_ROW_GAPS.get(layout)
+    if pairs and (column_gap or row_gap):
+        raise ValueError("--column-gap and --row-gap do not apply to --pairs, which finds gaps itself")
+    if sides and (pairs or also or column_gap or row_gap):
+        raise ValueError("--sides does not work with --pairs, --also, --column-gap or --row-gap")
     h, w = image.shape[:2]
     boxes = [bank for line in grid for bank in line] if boxes else [(0, 0, w, h)]
     for x, y, bw, bh in boxes:
         if min(x, y) < 0 or min(bw, bh) < 1 or x + bw > w or y + bh > h:
             raise ValueError(f"--box must lie inside the {w} x {h} image")
     z, across, down, oddness, missed, bank_quality, alike = read_banks(
-        image, boxes, bank_rows, bank_cols, column_gap, pairs, sides)
+        image, boxes, bank_rows, bank_cols, column_gap, pairs, sides, row_gap)
     # Blank columns do not show where the ground lines are, but the layout may tell.
     blank = (z > 0).mean(axis=0) < BLANK
     if not (column_gap or sides) and len(boxes) == 1 and layout in LAYOUT_GAPS and (
             blank.mean() > MANY_BLANK or "a column gap" in missed):
-        again = read_banks(image, boxes, bank_rows, bank_cols, LAYOUT_GAPS[layout])
+        again = read_banks(image, boxes, bank_rows, bank_cols, LAYOUT_GAPS[layout], row_gap=row_gap)
         # Marks left in a gap may only be a strap, so then the clearer read wins.
         if blank.mean() > MANY_BLANK or again[5][0] > bank_quality[0]:
             column_gap = LAYOUT_GAPS[layout]
@@ -1684,7 +1766,8 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
     # Other photos show cells that dust or blur hides in this one.
     reads, photos = [(z, oddness)], []
     for path, *place in also:
-        found = _read_also(image, boxes[0], across.mean(axis=0), down.mean(axis=1), path, place, column_gap, pairs)
+        found = _read_also(image, boxes[0], across.mean(axis=0), down.mean(axis=1), path, place, column_gap, pairs,
+                           row_gap)
         # Which of the two kinds is the mark may come out the other way round in part of an array.
         if combine.agreement(z, -found[0]) >= combine.SAME_BITS:
             found = -found[0], found[1]
@@ -1749,6 +1832,7 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
         "banks": [len(grid), len(grid[0])], "boxes_xywh": [list(b) for b in boxes],
         "bank_quality": [round(q, 2) for q in bank_quality], "banks_alike": round(alike, 2),
         "layout": layout, "pairs": pairs, "sides": sides, "column_gap": list(column_gap) if column_gap else None,
+        "row_gap": list(row_gap) if row_gap else None,
         "mark_reads_as": 0 if invert else 1,
         "share_of_marks": round(float((z > 0).mean()), 4),
         "marks_missed": missed,
@@ -1814,13 +1898,16 @@ def main():
     p.add_argument("--column-gap", type=int, nargs=2, metavar=("EVERY", "FIRST"),
                    help="where ground lines sit, if known: an extra gap every EVERY columns, the "
                         "first after FIRST (16 8 on the TMS1000; default: found from the photo)")
+    p.add_argument("--row-gap", type=int, nargs=2, metavar=("EVERY", "FIRST"),
+                   help="the same for rows, where ground lines run across the array")
     p.add_argument("--out", type=Path, default=Path("die2rom_out"))
     p.add_argument("--invert", action="store_true", help="read a mark as 0 instead of 1")
     p.add_argument("--layout", choices=["raw", *CHIP_LAYOUTS, "solve"], default="raw",
                    help="raw: one word per physical row; tms1000 (also TMS1100), tms1000c, "
                         "tms1400 (also TMS1470, TMS1670), tms1700, tms0980 (also TMS1980, "
                         "TMS0270; 9 bit), myk82 (with --pairs), ucom4, d8041, dmg, msp430, "
-                        "mk51, hp35, z8611: address order; "
+                        "mk51, hp35, z8611, mcs6530, kr3600, tms0800 (with --invert), "
+                        "tmc0430 (count its straps in --cols): address order; "
                         "solve: find the byte order from --known")
     p.add_argument("--pairs", action="store_true",
                    help="each contact serves the bit above it and the bit below it (MYK-82); "
@@ -1850,7 +1937,7 @@ def main():
                                 args.invert, args.layout, args.column_gap, args.known, args.pairs,
                                 args.dump, args.corners,
                                 [(path, *map(int, place)) for path, *place in args.also], args.parity,
-                                args.sides)
+                                args.sides, args.row_gap)
     except ValueError as error:
         p.error(str(error))
     if args.ledger:
