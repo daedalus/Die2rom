@@ -36,7 +36,10 @@ GOOD = 0.5             # quality from which alternate lines need not be read apa
 APART_GAIN = 0.1       # how much better reading them apart has to be
 HALF_LIMIT = 0.01      # a half that reads more of all cells differently proves nothing
 HALF_SURE = 0.1        # confidence left to a cell that one of its halves contradicts
-RELEARN_CELLS = 8192   # smaller arrays are too few examples; dirt then spoils clean cells
+RELEARN_CELLS = 8192   # smaller arrays are too few examples to bend the line; they get a straight one
+RELEARN_FEW = 512      # and below this even a straight line is not taught
+RELEARN_FEW_DAMP = 100   # keeps single odd cells of a small array from steering it
+RELEARN_FEW_FOLDS = 8    # more parts, so that each part is taught by more of the few cells
 RELEARN_AXES = 60      # leading appearance patterns the second pass looks at
 RELEARN_WAVES = 600    # random cosines that let it bend the line between marks and blanks
 RELEARN_BEND = 0.7     # how sharply they bend it
@@ -68,6 +71,9 @@ GAP_COST = 0.5         # what a gap has to earn, in standard deviations of the p
 EVEN_OUT = 6           # lines of contacts, either side, a line is rated against
 BAND = 24              # rows of contacts used to place the columns
 DRIFT_BLOCK = (6, 8)   # rows and columns of contacts that drift together, as in a stitched photo
+SIDE_BLUR = 0.12       # blur before the sides of contacts are compared, in rows; rough metal misleads
+SIDE_TALL = 0.7        # half the height compared beside it, in rows
+SIDE_IDLE = 0.05       # a wrong read leaves more contacts idle, or makes fewer differ on one side
 PAIR_DRIFT = 0.45      # how far a block may move from its neighbours, in pitches
 BLANK = 0.05            # a column with a smaller share of marks counts as nearly blank
 MANY_BLANK = 0.1       # share of such columns from which ground lines are hard to place
@@ -753,35 +759,44 @@ def _check_halves(raw, z):
     return np.where(agree < 0, sign * np.minimum(np.abs(z), HALF_SURE), z)
 
 
+def _bent(x, rng):
+    """Return the cells' looks in a form in which a straight line can bend."""
+    _, axes = np.linalg.eigh(np.cov(x.T))
+    x = x @ axes[:, -RELEARN_AXES:]
+    x /= np.sqrt((x ** 2).sum(axis=1).mean())
+    waves = x @ rng.normal(0, RELEARN_BEND, (x.shape[1], RELEARN_WAVES))
+    return np.column_stack([np.cos(waves + rng.uniform(0, 2 * np.pi, RELEARN_WAVES)),
+                            RELEARN_LINEAR * x, np.ones(len(x))])
+
+
 def _relearn(raw, z):
     """Sort the cells once more, taught by the first read; return the new confidence.
 
     The first read draws a straight line between marks and blanks. This one may bend, so
     it copes better with uneven light and dirt. It takes the place of the network trained on
     hand-sorted cells in dbalsom/x86_microcode, but needs no examples. A cell keeps the
-    lower of both confidences, and one that changes sides is left uncertain.
+    lower of both confidences, and one that changes sides is left uncertain. Small arrays
+    get a straight line again, but one drawn through every spot of the cells at once.
     """
-    if z.size < RELEARN_CELLS:
+    if z.size < RELEARN_FEW:
         return z
     x = raw.reshape(len(raw), -1)
     x = (x - x.mean(axis=0)) / (x.std(axis=0) + 1e-3)
-    _, axes = np.linalg.eigh(np.cov(x.T))
-    x = x @ axes[:, -RELEARN_AXES:]
-    x /= np.sqrt((x ** 2).sum(axis=1).mean())
 
     # Seeded, so that the same photo always gives the same bits.
     rng = np.random.default_rng(0)
-    waves = x @ rng.normal(0, RELEARN_BEND, (x.shape[1], RELEARN_WAVES))
-    x = np.column_stack([np.cos(waves + rng.uniform(0, 2 * np.pi, RELEARN_WAVES)),
-                         RELEARN_LINEAR * x, np.ones(len(x))])
-    fold = rng.integers(0, RELEARN_FOLDS, len(x))
-    damp = RELEARN_DAMP * np.eye(x.shape[1])
+    small = z.size < RELEARN_CELLS
+    x = np.column_stack([x, np.ones(len(x))]) if small else _bent(x, rng)
+    folds, rounds, damp = ((RELEARN_FEW_FOLDS, 1, RELEARN_FEW_DAMP) if small
+                           else (RELEARN_FOLDS, RELEARN_ROUNDS, RELEARN_DAMP))
+    fold = rng.integers(0, folds, len(x))
+    damp = damp * np.eye(x.shape[1])
 
     found = z.ravel()
-    for _ in range(RELEARN_ROUNDS):
+    for _ in range(rounds):
         sure = np.abs(found) >= np.quantile(np.abs(found), RELEARN_SKIP)
         judged = np.empty(len(x))
-        for k in range(RELEARN_FOLDS):
+        for k in range(folds):
             taught = (fold != k) & sure
             cells = x[taught]
             weights = np.linalg.solve(cells.T @ cells + damp, cells.T @ np.sign(found[taught]))
@@ -1237,6 +1252,73 @@ def read_pairs(image, rows, cols):
     return z, x[:-1].repeat(2, axis=0), bit_y, oddness, _missed_contacts(spots, x, y)
 
 
+def read_sides(image, rows, cols):
+    """Read an array whose contacts each serve the bit to the left and the bit to the right.
+
+    A place where both are blank has no contact. So the contacts are read first, then the
+    sides of those that are there. Returns the same as read_bits.
+    """
+    if rows < 4 or cols % 2 or cols < 8:
+        raise ValueError("--sides needs at least 4 rows and an even number of columns, at least 8")
+    h, w = image.shape[:2]
+    cell = min(2 * w / cols, h / rows)
+    if cell > PAIR_CELL:
+        factor = PAIR_CELL / cell
+        small = cv2.resize(image, None, fx=factor, fy=factor, interpolation=cv2.INTER_AREA)
+        z, xs, ys, odd, missed = read_sides(small, rows, cols)
+        return z, (xs + 0.5) / factor - 0.5, (ys + 0.5) / factor - 0.5, odd, missed
+    spots, xs, ys, spot_odd, missed = read_bits(image, rows, cols // 2)
+    pitch = float(np.median(np.diff(xs))), float(np.median(np.diff(ys)))
+    pixels = cv2.GaussianBlur(image.astype(np.float32), (0, 0), SIDE_BLUR * pitch[1])
+    stack = np.dstack([pixels, pixels.sum(axis=2)])
+    x, y = np.meshgrid(xs, ys)
+
+    # Fold the left side onto the right one: they are mirror images.
+    away, tall = np.meshgrid(np.linspace(0, 0.5, N) * pitch[0], np.linspace(-SIDE_TALL, SIDE_TALL, N) * pitch[1])
+
+    def split(marks):
+        """Sort the sides of these places in two.
+
+        Returns (idle, spread, confidence, oddness, marks, patches), or None; idle is the share
+        of places that serve neither side.
+        """
+        folded = []
+        for side in (-1, 1):
+            px, py = x[marks][:, None] + side * away.ravel(), y[marks][:, None] + tall.ravel()
+            raw = np.stack([_sample(stack[..., k], px, py) for k in range(stack.shape[2])], axis=-1)
+            folded.append((raw - np.median(raw, axis=0)).reshape(-1, N, N, stack.shape[2]))
+        raw = np.concatenate(folded)
+        found = _classify(raw, (2, int(marks.sum())))
+        if found is None:
+            return None
+        spread, sure, _, side_odd = found
+        # A contact that serves neither side makes no sense, which tells marks from blanks.
+        if (sure < 0).all(axis=0).sum() > (sure > 0).all(axis=0).sum():
+            sure = -sure
+        # A grid between the contacts sees all or none of the marks on one side.
+        share = (sure > 0).mean(axis=1)
+        if min(share.min(), 1 - share.max()) < SIDE_IDLE:
+            return None
+        return (sure < 0).all(axis=0).mean(), spread, sure, side_odd, marks, raw
+
+    # Contacts may outnumber the empty places, so both are tried as contacts.
+    splits = [found for found in (split(spots > 0), split(spots < 0)) if found]
+    idle, _, sure, side_odd, marks, raw = min(splits, key=lambda found: found[:2], default=(1,) + (None,) * 5)
+    if idle > SIDE_IDLE:
+        raise ValueError("too many contacts serve neither side; is this --sides, and are --box, --rows "
+                         "and --cols right?")
+    sure = _relearn(raw, sure)
+
+    # Doubt about the contact is doubt about both its bits.
+    z = -np.abs(spots).repeat(2, axis=1)
+    odd = spot_odd.repeat(2, axis=1)
+    for k in (0, 1):
+        z[:, k::2][marks] = np.sign(sure[k]) * np.minimum(np.abs(sure[k]), np.abs(spots[marks]))
+        odd[:, k::2][marks] = np.maximum(odd[:, k::2][marks], side_odd[k])
+    bit_x = (xs[:, None] + np.array([-0.25, 0.25]) * pitch[0]).ravel()
+    return z, bit_x, ys, odd, missed
+
+
 def verilog(words, width, note):
     """A synchronous ROM holding the given integers."""
     depth = len(words)
@@ -1378,7 +1460,7 @@ def _read_pooled(crops, found, rows, cols, across):
     return [(z[place], *grid, oddness[place], missed) for place, grid in zip(places, grids)]
 
 
-def read_banks(image, boxes, rows, cols, column_gap=None, pairs=False):
+def read_banks(image, boxes, rows, cols, column_gap=None, pairs=False, sides=False):
     """Read banks of rows x cols bits each and join them as they lie on the die.
 
     Returns the same as read_bits, with a position per cell, then the quality of each
@@ -1390,7 +1472,7 @@ def read_banks(image, boxes, rows, cols, column_gap=None, pairs=False):
     found = []
     for i, crop in enumerate(crops):
         try:
-            found.append(read_pairs(crop, rows, cols) if pairs else
+            found.append(read_pairs(crop, rows, cols) if pairs else read_sides(crop, rows, cols) if sides else
                          read_bits(crop, rows, cols, column_gap))
         except ValueError as error:
             raise ValueError(f"bank {i + 1}: {error}" if len(flat) > 1 else str(error)) from error
@@ -1404,7 +1486,10 @@ def read_banks(image, boxes, rows, cols, column_gap=None, pairs=False):
         return _align_banks(looks, [bank[0] for bank in found])
 
     z, alike = [found[0][0]], 1.0
-    if len(flat) > 1:
+    if len(flat) > 1 and sides:
+        # The contacts themselves tell marks from blanks there, in each bank.
+        z = [bank[0] for bank in found]
+    elif len(flat) > 1:
         z, alike = align(found)
         # Banks whose marks look different were hardly all read right, so read them as one too.
         pooled = None if alike >= SAME or pairs else _read_pooled(crops, found, rows, cols, len(grid[0]))
@@ -1541,7 +1626,8 @@ def _overlay(image, z, doubt, xs, ys):
 
 
 def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="raw",
-             column_gap=None, known=None, pairs=False, dump=None, corners=None, also=(), parity=None):
+             column_gap=None, known=None, pairs=False, dump=None, corners=None, also=(), parity=None,
+             sides=False):
     # Check the known words and the array size before the slow read.
     if layout == "solve" and not known:
         raise ValueError("--layout solve needs --known")
@@ -1576,16 +1662,18 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
         raise ValueError(f"the {layout} layout needs --pairs")
     if pairs and column_gap:
         raise ValueError("--column-gap does not apply to --pairs, which finds gaps itself")
+    if sides and (pairs or also or column_gap):
+        raise ValueError("--sides does not work with --pairs, --also or --column-gap")
     h, w = image.shape[:2]
     boxes = [bank for line in grid for bank in line] if boxes else [(0, 0, w, h)]
     for x, y, bw, bh in boxes:
         if min(x, y) < 0 or min(bw, bh) < 1 or x + bw > w or y + bh > h:
             raise ValueError(f"--box must lie inside the {w} x {h} image")
     z, across, down, oddness, missed, bank_quality, alike = read_banks(
-        image, boxes, bank_rows, bank_cols, column_gap, pairs)
+        image, boxes, bank_rows, bank_cols, column_gap, pairs, sides)
     # Blank columns do not show where the ground lines are, but the layout may tell.
     blank = (z > 0).mean(axis=0) < BLANK
-    if not column_gap and len(boxes) == 1 and layout in LAYOUT_GAPS and (
+    if not (column_gap or sides) and len(boxes) == 1 and layout in LAYOUT_GAPS and (
             blank.mean() > MANY_BLANK or "a column gap" in missed):
         again = read_banks(image, boxes, bank_rows, bank_cols, LAYOUT_GAPS[layout])
         # Marks left in a gap may only be a strap, so then the clearer read wins.
@@ -1660,7 +1748,7 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
         "image": str(image_path), "box_xywh": [x, y, bw, bh], "rows": rows, "cols": cols,
         "banks": [len(grid), len(grid[0])], "boxes_xywh": [list(b) for b in boxes],
         "bank_quality": [round(q, 2) for q in bank_quality], "banks_alike": round(alike, 2),
-        "layout": layout, "pairs": pairs, "column_gap": list(column_gap) if column_gap else None,
+        "layout": layout, "pairs": pairs, "sides": sides, "column_gap": list(column_gap) if column_gap else None,
         "mark_reads_as": 0 if invert else 1,
         "share_of_marks": round(float((z > 0).mean()), 4),
         "marks_missed": missed,
@@ -1737,6 +1825,9 @@ def main():
     p.add_argument("--pairs", action="store_true",
                    help="each contact serves the bit above it and the bit below it (MYK-82); "
                         "count guard columns in --cols")
+    p.add_argument("--sides", action="store_true",
+                   help="each contact serves the bit to its left and the bit to its right, and is left out "
+                        "where both are blank (NEC V20 microcode)")
     p.add_argument("--known", metavar="WORDS",
                    help="known bytes for --layout solve, comma separated: VALUE, ADDR:VALUE or "
                         "ADDR:VALUE:MASK (e.g. 0x31,0x10:0x80:0x80)")
@@ -1758,7 +1849,8 @@ def main():
         _, _, report = read_rom(args.image, args.out, args.rows, args.cols, args.box,
                                 args.invert, args.layout, args.column_gap, args.known, args.pairs,
                                 args.dump, args.corners,
-                                [(path, *map(int, place)) for path, *place in args.also], args.parity)
+                                [(path, *map(int, place)) for path, *place in args.also], args.parity,
+                                args.sides)
     except ValueError as error:
         p.error(str(error))
     if args.ledger:
@@ -1782,10 +1874,11 @@ def main():
     if report["quality"] < POOR:
         print("warning: the cells do not split cleanly in every row and column, so the bits may show "
               "the wiring and not the marks")
-    if report["blank_columns"] > MANY_BLANK * report["cols"] and not (report["column_gap"] or args.pairs):
+    if report["blank_columns"] > MANY_BLANK * report["cols"] and not (
+            report["column_gap"] or args.pairs or args.sides):
         print("warning: many columns are nearly blank, so the ground lines may be misplaced and "
               "whole columns shifted; set --column-gap if you know the layout")
-    elif report["blank_edge"] and not (report["column_gap"] or args.pairs):
+    elif report["blank_edge"] and not (report["column_gap"] or args.pairs or args.sides):
         print("warning: the first or last column is nearly blank, so the grid may start one column "
               "off; trim margins with --box")
     if args.layout == "solve":

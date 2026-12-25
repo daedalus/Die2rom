@@ -12,7 +12,7 @@ from die2rom.rom import (ALIKE, CHIP_LAYOUTS, LOCAL_GAIN, N, ODD, PAIR_LAYOUTS, 
                          _check_halves, _features, _find_grid, _local_contrast, _outvote_dirt, _relearn, d8041_bytes,
                          _file_cells, _tilt, _to_file, code_check, dmg_bytes,
                          flatten, hp35_words, mk51_words, msp430_bytes, myk82_words, parse_dump,
-                         parse_known, parse_parity, read_bits, read_pairs, read_rom, repair_bits, solve_layout, tms0980_words, tms1000_bytes, tms1000c_bytes,
+                         parse_known, parse_parity, read_bits, read_pairs, read_rom, read_sides, repair_bits, solve_layout, tms0980_words, tms1000_bytes, tms1000c_bytes,
                          tms1400_bytes, tms1700_bytes, ucom4_bytes, verilog, z8611_bytes)
 
 
@@ -581,6 +581,82 @@ def test_pairs_files_agree(tmp_path, monkeypatch):
     assert "myk82" in PAIR_LAYOUTS and (tmp_path / "rom_overlay.png").exists()
 
 
+def _side_photo(bits, plain=(), noise=6, seed=1):
+    """Draw a contact on a bright line where either neighbor is a mark, with a dark gap toward each mark."""
+    rows, cols = bits.shape
+    image = np.full((rows * 16 + 16, cols * 14 + 16, 3), (150, 150, 130), float)
+    for r in range(rows):
+        y = 16 + 16 * r
+        image[y - 2:y + 3] = (225, 235, 235)
+        for c in range(0, cols, 2):
+            x = 22 + 14 * c
+            if not bits[r, c:c + 2].any() and (r, c) not in plain:
+                continue
+            for k, side in ((0, -1), (1, 1)):
+                if bits[r, c + k]:
+                    near, far = sorted((x + side * 4, x + side * 10))
+                    image[y - 7:y - 2, near:far] = image[y + 3:y + 8, near:far] = (60, 60, 50)
+            cv2.circle(image, (x, y), 4, (60, 70, 160), -1)
+    image += np.random.default_rng(seed).normal(0, noise, image.shape)
+    return np.clip(cv2.GaussianBlur(image, (0, 0), 1), 0, 255).astype(np.uint8)
+
+
+@pytest.mark.parametrize("share", [0.15, 0.3, 0.4])
+def test_sides_reads_shared_contacts(share):
+    # Measured on the NEC V20 microcode: 3 of 29,928 bits wrong, all 3 listed as uncertain.
+    bits = _bits(48, 64, seed=31, share=share)
+    z, xs, ys, _, _ = read_sides(_side_photo(bits), 48, 64)
+    assert ((z > 0) == bits).all()
+    assert len(xs) == 64 and len(ys) == 48 and (np.diff(xs) > 0).all()
+
+
+def test_sides_does_not_read_plain_contacts():
+    # Falsification: contacts without a gap on either side hold no bits, so nothing may pass as sure.
+    marks = _bits(48, 32, seed=32, share=0.4)
+    photo = _side_photo(np.zeros((48, 64), bool), {(int(r), 2 * int(c)) for r, c in np.argwhere(marks)})
+    try:
+        z, _, _, oddness, _ = read_sides(photo, 48, 64)
+    except ValueError:
+        return
+    assert ((np.abs(z) < UNSURE) | (oddness > ODD)).mean() > 0.05
+
+
+def test_sides_lone_plain_contacts_keep_marks():
+    # Adversarial: a few contacts that serve nothing must not turn all marks into blanks.
+    bits = _bits(48, 64, seed=33, share=0.3)
+    bits[5, 10:12] = bits[20, 30:32] = bits[33, 50:52] = False
+    z, *_ = read_sides(_side_photo(bits, {(5, 10), (20, 30), (33, 50)}), 48, 64)
+    assert ((z > 0) == bits).all()
+
+
+@pytest.mark.parametrize("share", [0.5, 0.6])
+def test_sides_refuses_a_slipped_grid(share):
+    # Adversarial: so many marks that the grid settles between the contacts; that once passed as sure.
+    bits = _bits(48, 64, seed=31, share=share)
+    with pytest.raises(ValueError, match="serve"):
+        read_sides(_side_photo(bits), 48, 64)
+
+
+def test_sides_rejects_bad_input(tmp_path):
+    flat = np.full((400, 400, 3), 90, np.uint8)
+    for rows, cols in ((3, 64), (32, 63), (32, 6), (32, 32)):
+        with pytest.raises(ValueError):
+            read_sides(flat, rows, cols)
+    cv2.imwrite(str(tmp_path / "die.png"), flat)
+    with pytest.raises(ValueError, match="--sides"):
+        read_rom(tmp_path / "die.png", tmp_path, 32, 32, pairs=True, sides=True)
+
+
+def test_sides_reads_two_banks(tmp_path):
+    left, right = (_bits(48, 64, seed=s, share=0.3) for s in (34, 35))
+    photos = [_side_photo(bits, seed=s) for s, bits in enumerate((left, right))]
+    h, w = photos[0].shape[:2]
+    cv2.imwrite(str(tmp_path / "die.png"), np.hstack([photos[0], np.full((h, 60, 3), 90, np.uint8), photos[1]]))
+    bits, _, report = read_rom(tmp_path / "die.png", tmp_path / "out", 48, 64, sides=True,
+                               box=[(0, 0, w, h), (w + 60, 0, w, h)])
+    assert (bits == np.hstack([left, right])).all() and report["sides"]
+
+
 def _bank_photo(grid, space=120, **options):
     """Draw banks of bits apart from each other; returns the photo and one box per bank."""
     photos = [[_photo(bits, margin=4, seed=10 * r + c, **options) for c, bits in enumerate(line)]
@@ -855,8 +931,39 @@ def test_relearning_never_hides_doubt():
     assert changed <= RELEARN_LIMIT
 
 
-def test_relearning_leaves_small_arrays_alone():
-    bits, raw = _marked_patches((32, 64))
+def test_small_arrays_are_relearned():
+    # Measured on 2048-cell windows of 6 photos with known contents: 35 wrong bits became 23, unlisted ones 14 became 7.
+    bits, raw = _marked_patches((32, 80))
+    first = np.where(bits, 1.0, -1.0)
+    slips = np.random.default_rng(2).random(bits.shape) < 0.008
+    first[slips] *= -0.2
+    z = _relearn(raw, first)
+    assert slips.sum() >= 10 and ((z > 0) != bits).sum() <= 2
+    assert (np.abs(z[(z > 0) != (first > 0)]) < UNSURE).all()
+
+
+def test_small_noise_teaches_nothing():
+    # Falsification: patches of pure noise say nothing about the first read.
+    raw = np.random.default_rng(3).normal(0, 1, (32 * 80, N, N, 1))
+    first = np.where(_bits(32, 80, seed=4), 1.0, -1.0)
+    assert (_relearn(raw, first) == first).all()
+
+
+def test_small_dirt_stays_doubted():
+    # Adversarial: dirt that looks like clear marks must not become sure or spoil clean cells.
+    bits, raw = _marked_patches((32, 80), seed=5)
+    first = np.where(bits, 1.0, -1.0)
+    dirty = np.zeros(bits.shape, bool)
+    dirty[10:12, 20:26] = True
+    raw[dirty.ravel(), 2:7, 2:7] = 2
+    first[dirty] = 0.1
+    z = _relearn(raw, first)
+    assert (np.abs(z[dirty]) < UNSURE).all()
+    assert ((z > 0) == bits)[~dirty].all()
+
+
+def test_relearning_leaves_tiny_arrays_alone():
+    bits, raw = _marked_patches((16, 16))
     first = np.where(bits, 0.9, -0.8)
     assert (_relearn(raw, first) == first).all()
 
