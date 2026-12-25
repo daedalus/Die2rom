@@ -84,6 +84,34 @@ A cell read as blank whose middle looks like a mark is listed as uncertain, even
 neither. On 24 photos with known contents 131 wrong bits were not listed; this lists 75 of them, 64 on one
 photo, and adds 366 right ones to a list of 1954. The rule was chosen on these photos.
 
+Several photos of one die, or of two chips with the same ROM, read better together:
+
+```bash
+python -m die2rom.rom first.jpg --box X Y W H --rows R --cols C --also second.jpg --also third.jpg
+```
+
+The others may be turned, tilted, or show only a part. They are lined up with the first by themselves. If that
+fails, as with chips etched differently, give the array's box or corners after the file name. Each cell is taken from
+the photo that shows it best, and cells on which photos disagree are listed as uncertain. A photo that agrees with
+the first on less than 90% of marks or blanks is not used. If no photo shows the whole array, stitch them
+first with `python -m die2rom.combine a.jpg b.jpg c.jpg --out whole.png`, then read `whole.png` with `--also` for
+each part.
+
+| Photos | Wrong bits, one photo | Together |
+|---|---|---|
+| Fabulous Fred, two chips etched differently | 30 and 80 | 1 |
+| MYK-82 program, two exposures | 44 (first one) | 31 |
+| EVA-11, 4 simulated tilted shots | 17 (first one) | 3 |
+| Battleship, the same | 17, 12, 10, 18 | 3 |
+| Entex Baseball 1, the same | 35, 25, 78, 22 | 15 |
+| EVA-11, 4 simulated parts, stitched | 24, 9, 6, 14, 9 (stitched, then each part) | 10 |
+| Battleship, the same | | 7 |
+| Entex Baseball 1, the same | 46, 28, 5, 96, 8 | 78 |
+
+The simulated shots are real photos turned by up to 4°, blurred, and given noise and dust of their own. The
+last row shows the limit: at about 9 px per cell a bad shot can be sure of wrong bits. Copies of one photo
+add nothing.
+
 If someone has published the checksums of a dump, `--dump CRC SHA1` (as [MAME](https://www.mamedev.org/) lists
 them) tells whether `rom.bin` matches. If not, it looks for the misread bits: up to 6 among the 200 most doubtful
 cells, 3 there and any 2 others, or 6 among the 120 most doubtful and any one other. The changed bits are listed as

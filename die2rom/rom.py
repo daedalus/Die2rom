@@ -12,7 +12,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from die2rom import ledger, pipeline
+from die2rom import combine, ledger, pipeline
 from die2rom.repair import find_flips
 
 N = 9                  # samples per patch side
@@ -51,7 +51,7 @@ VOTE_STRANGE = 4.0     # a spot this many spreads from both kinds is dirt and sa
 VOTE_AROUND = 11       # cells across the area whose blanks a cell is compared with
 VOTE_MARK = 0.3        # vote (-1 blank, 1 mark) from which a cell read as blank becomes a mark
 VOTE_DOUBT = 0.2       # and from which it is at least uncertain
-CENTER = 1              # spots around the middle that show a mark whose edges look unusual
+CENTER = 1             # spots around the middle that show a mark whose edges look unusual
 CENTER_SURE = 0.9      # a blank more certain than this is not doubted for its middle
 HIDES = 2.5            # a gap of this many pitches has room for a strap and a line
 LINE_COST = 0.05       # quality that a line moved into such a gap may cost
@@ -74,6 +74,7 @@ MANY_BLANK = 0.1       # share of such columns from which ground lines are hard 
 ALIKE = 0.6             # marks of two banks that look less alike than this were not both read right
 SAME = 0.9             # banks at least this alike need not be read together
 LEADS = 3              # best banks whose grid is tried on all others
+IN_VIEW = 0.99         # share of the array another photo must show where it is read as a whole
 TILTED = 0.5           # warn when a line leaves its row by this many cells across the array
 WORD_BITS = 8          # bits per word the layout solver assembles
 SOLVE_LIST = 10        # best solver candidates kept in rom.json
@@ -998,6 +999,29 @@ def read_bits(image, rows, cols, column_gap=None):
     return _check_halves(raw, _outvote_dirt(raw, _relearn(raw, z))), xs, ys, oddness, missed
 
 
+def read_on_grid(image, xs, ys):
+    """Read cells whose places are known from another photo; returns (confidence, oddness)."""
+    cell = min(np.median(np.diff(xs)), np.median(np.diff(ys)))
+    if cell > MAX_CELL:
+        factor = MAX_CELL / cell
+        small = cv2.resize(image, None, fx=factor, fy=factor, interpolation=cv2.INTER_AREA)
+        return read_on_grid(small, (xs + 0.5) * factor - 0.5, (ys + 0.5) * factor - 0.5)
+    best = None
+    plain = _features(image, cell)
+    for sharpen in (False, True):
+        stack = _by_plane(np.dstack([_local_contrast(image, cell), plain])) if sharpen else plain
+        raw = _patches(stack, xs, ys, cell)
+        found = _classify_lines(raw, (len(ys), len(xs)))
+        if found and (best is None or _quality(found[1]) > best[0] + LOCAL_GAIN):
+            best = _quality(found[1]), raw, found[1], found[3]
+        if best and best[0] >= CLEAR:
+            break
+    if best is None:
+        raise ValueError("the cells do not fall into two kinds")
+    _, raw, z, oddness = best
+    return _check_halves(raw, _outvote_dirt(raw, _relearn(raw, z))), oddness
+
+
 def _slope(response, limit=MAX_SLOPE):
     """Shift per px across the image that makes the column sums sharpest, and those sums."""
     h, w = response.shape
@@ -1408,6 +1432,52 @@ def flatten(image, corners):
     return cv2.warpPerspective(image, matrix, (w, h), borderMode=cv2.BORDER_REPLICATE)
 
 
+def _read_also(image, box, xs, ys, path, place, column_gap, pairs):
+    """Read another photo of the array: (confidence, oddness), NaN for cells it does not show.
+
+    place is its own box or corners, or empty to line it up with the first photo.
+    """
+    other = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    if other is None:
+        raise ValueError(f"cannot read image: {path}")
+    if len(place) == 4:
+        x, y, w, h = place
+        place = [x, y, x + w, y, x + w, y + h, x, y + h]
+    if place:
+        other = flatten(other, place)
+        z, _, _, oddness, _ = (read_pairs(other, len(ys), len(xs)) if pairs else
+                               read_bits(other, len(ys), len(xs), column_gap))
+        return z, oddness
+    matrix = combine.align(image, other)
+    if matrix is None:
+        raise ValueError(f"{path} does not line up with the first photo; give its box or corners")
+    # Only the array matters from here on.
+    x, y, w, h = box
+    brought, seen = combine.bring(other, matrix @ np.array([[1, 0, x], [0, 1, y], [0, 0, 1.0]]), (w, h))
+    if pairs:
+        # Shared contacts are found as a whole, so all of them must be in view.
+        if seen.mean() < IN_VIEW:
+            raise ValueError(f"{path} must show the whole array with --pairs")
+        z, new_xs, new_ys, oddness, _ = read_pairs(brought, len(ys), len(xs))
+        # Its grid may have started a line off; the places tell by how many.
+        down, right = (int(round(np.median(new - old) * (len(old) - 1) / (old[-1] - old[0])))
+                       for new, old in ((new_ys.mean(axis=1), ys - y), (new_xs.mean(axis=0), xs - x)))
+        return combine.slide(z, down, right), combine.slide(oddness, down, right)
+    xs, ys = xs - x, ys - y
+    z, oddness = np.full((2, len(ys), len(xs)), np.nan)
+    part = combine.in_view(seen, xs, ys)
+    if part is None:
+        raise ValueError(f"{path} shows too little of the array")
+    r0, r1, c0, c1 = part
+    # Cut to the cells in view, so that what lies outside does not count.
+    pitch = np.median(np.diff(xs)), np.median(np.diff(ys))
+    left, top = max(0, int(xs[c0] - pitch[0])), max(0, int(ys[r0] - pitch[1]))
+    right, bottom = int(xs[c1 - 1] + pitch[0]) + 2, int(ys[r1 - 1] + pitch[1]) + 2
+    z[r0:r1, c0:c1], oddness[r0:r1, c0:c1] = read_on_grid(
+        brought[top:bottom, left:right], xs[c0:c1] - left, ys[r0:r1] - top)
+    return z, oddness
+
+
 def _tilt(image, rows, cols):
     """How many cells a line leaves its row or column by, from one side to the other."""
     h, w = image.shape[:2]
@@ -1430,7 +1500,7 @@ def _overlay(image, z, doubt, xs, ys):
 
 
 def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="raw",
-             column_gap=None, known=None, pairs=False, dump=None, corners=None):
+             column_gap=None, known=None, pairs=False, dump=None, corners=None, also=()):
     # Check the known words and the array size before the slow read.
     if layout == "solve" and not known:
         raise ValueError("--layout solve needs --known")
@@ -1440,6 +1510,10 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
     dump = parse_dump(*dump) if dump else None
     if corners and box:
         raise ValueError("give either --corners or --box")
+    if any(len(place) not in (0, 4, 8) for _, *place in also):
+        raise ValueError("--also takes a photo and nothing, its box (4 numbers) or its corners (8)")
+    if also and np.ndim(box) == 2 and len(box) > 1:
+        raise ValueError("--also does not work with several boxes")
     # One box or several; each holds rows x cols bits.
     boxes = [box] if box is not None and np.ndim(box) == 1 else box
     grid = bank_grid(boxes) if boxes else [[None]]
@@ -1473,10 +1547,23 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
             column_gap = LAYOUT_GAPS[layout]
             z, across, down, oddness, missed, bank_quality, alike = again
             blank = (z > 0).mean(axis=0) < BLANK
+    # Other photos show cells that dust or blur hides in this one.
+    reads, photos = [(z, oddness)], []
+    for path, *place in also:
+        found = _read_also(image, boxes[0], across.mean(axis=0), down.mean(axis=1), path, place, column_gap, pairs)
+        # Which of the two kinds is the mark may come out the other way round in part of an array.
+        if combine.agreement(z, -found[0]) >= combine.SAME_BITS:
+            found = -found[0], found[1]
+        same = combine.agreement(z, found[0])
+        photos.append({"image": str(path), "cells_seen": int(np.isfinite(found[0]).sum()),
+                       "agreement": round(same, 3), "used": same >= combine.SAME_BITS})
+        if photos[-1]["used"]:
+            reads.append(found)
+    z, oddness, differ = combine.surest(reads)
     x, y = min(b[0] for b in boxes), min(b[1] for b in boxes)
     bw, bh = max(b[0] + b[2] for b in boxes) - x, max(b[1] + b[3] for b in boxes) - y
     bits = (z > 0) ^ invert
-    doubt = (np.abs(z) < UNSURE) | (oddness > ODD)
+    doubt = (np.abs(z) < UNSURE) | (oddness > ODD) | differ
     unsure = np.argwhere(doubt)
 
     # Search the misread bits that a known dump gives away.
@@ -1539,6 +1626,9 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
         report["corners_xy"] = np.array(corners).reshape(4, 2).tolist()
     elif len(boxes) == 1 and not pairs:
         report["tilt"] = _tilt(image[y:y + bh, x:x + bw], rows, cols)
+    if also:
+        report["also"] = photos
+        report["photos_disagree"] = int(differ.sum())
     if layout in CODE_LAYOUTS:
         report["code_check"] = _check_code(bits)
     if dump:
@@ -1568,6 +1658,10 @@ def main():
     p.add_argument("--corners", type=int, nargs=8, metavar=("X1", "Y1", "X2", "Y2", "X3", "Y3", "X4", "Y4"),
                    help="instead of --box, for a tilted photo: the four corners of the array, "
                         "clockwise from the top left")
+    p.add_argument("--also", nargs="+", action="append", default=[], metavar=("PHOTO", "PLACE"),
+                   help="another photo of the same ROM, however tilted, whole or in part; each cell is "
+                        "taken from the photo that shows it best. If it does not line up by itself, "
+                        "give its box (X Y W H) or corners after it")
     p.add_argument("--column-gap", type=int, nargs=2, metavar=("EVERY", "FIRST"),
                    help="where ground lines sit, if known: an extra gap every EVERY columns, the "
                         "first after FIRST (16 8 on the TMS1000; default: found from the photo)")
@@ -1599,7 +1693,8 @@ def main():
             p.error(f"already processed ({ledger.describe(past)}); --again reads it anyway")
         _, _, report = read_rom(args.image, args.out, args.rows, args.cols, args.box,
                                 args.invert, args.layout, args.column_gap, args.known, args.pairs,
-                                args.dump, args.corners)
+                                args.dump, args.corners,
+                                [(path, *map(int, place)) for path, *place in args.also])
     except ValueError as error:
         p.error(str(error))
     if args.ledger:
@@ -1608,6 +1703,10 @@ def main():
     total = report["rows"] * report["cols"]
     print(f"read {total} bits, {report['uncertain_count']} uncertain; "
           f"check {args.out / 'rom_overlay.png'}")
+    for photo in report.get("also", []):
+        print(f"{photo['image']}: {photo['cells_seen']} cells seen, {photo['agreement']:.1%} agree")
+        if not photo["used"]:
+            print("warning: that is too little for a photo of the same ROM, so it was not used")
     if report["marks_missed"]:
         print(f"warning: the grid leaves out marks ({', '.join(report['marks_missed'])}); "
               "check --rows, --cols and --box")
