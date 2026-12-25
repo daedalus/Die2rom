@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 
 from die2rom import combine, ledger, pipeline
-from die2rom.repair import find_flips
+from die2rom.repair import PARITY_DOUBT, find_flips, parity_errors
 
 N = 9                  # samples per patch side
 PATTERNS = 30          # leading appearance patterns used to tell cells apart
@@ -329,6 +329,25 @@ def repair_bits(bits, doubt, layout, dump):
     if flips is None:
         return None
     return sorted((int(cells[i]) // bits.shape[1], int(cells[i]) % bits.shape[1]) for i in flips)
+
+
+def parse_parity(kind, count, axis, shape):
+    """Check --parity against the array; return (whether the 1s are odd in number, bits, axis)."""
+    if kind not in ("odd", "even") or axis not in ("rows", "cols") or not str(count).isdigit():
+        raise ValueError("--parity needs odd or even, the bits per word, and rows or cols")
+    lines = shape[axis == "cols"]
+    if int(count) < 2 or lines % int(count):
+        raise ValueError(f"--parity: {lines} {axis} do not split into {count} equal blocks, one per bit")
+    return kind == "odd", int(count), axis
+
+
+def repair_parity(bits, z, oddness, parity):
+    """Chance that each cell is misread, where bit k of all words lies in block k of rows or cols."""
+    odd, count, axis = parity
+    turn = np.transpose if axis == "cols" else np.asarray
+    shape = turn(bits).shape
+    chance = parity_errors(*(turn(v).reshape(count, -1) for v in (bits, np.abs(z), oddness)), odd)
+    return turn(chance.reshape(shape))
 
 
 def parse_dump(crc, sha1):
@@ -1522,7 +1541,7 @@ def _overlay(image, z, doubt, xs, ys):
 
 
 def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="raw",
-             column_gap=None, known=None, pairs=False, dump=None, corners=None, also=()):
+             column_gap=None, known=None, pairs=False, dump=None, corners=None, also=(), parity=None):
     # Check the known words and the array size before the slow read.
     if layout == "solve" and not known:
         raise ValueError("--layout solve needs --known")
@@ -1550,6 +1569,7 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
     grid = bank_grid(boxes) if boxes else [[None]]
     bank_rows, bank_cols = rows, cols
     rows, cols = rows * len(grid), cols * len(grid[0])
+    parity = parse_parity(*parity, (rows, cols)) if parity else None
     if layout in CHIP_LAYOUTS:
         CHIP_LAYOUTS[layout][0](np.zeros((rows, cols), bool))
     if layout in PAIR_LAYOUTS and not pairs:
@@ -1590,10 +1610,17 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
     bw, bh = max(b[0] + b[2] for b in boxes) - x, max(b[1] + b[3] for b in boxes) - y
     bits = (z > 0) ^ invert
     doubt = (np.abs(z) < UNSURE) | (oddness > ODD) | differ
+
+    # Parity gives away single misread bits; what it leaves open is uncertain, what it settles is not.
+    read, flips = bits, None
+    if parity:
+        chance = repair_parity(bits, z, oddness, parity)
+        bits = bits ^ (chance > 0.5)
+        doubt = np.minimum(chance, 1 - chance) > PARITY_DOUBT
+    settled = bits
     unsure = np.argwhere(doubt)
 
     # Search the misread bits that a known dump gives away.
-    read, flips = bits, None
     if dump:
         flips = repair_bits(bits, np.maximum(UNSURE / (np.abs(z) + 1e-9), oddness / ODD), layout, dump)
         if flips:
@@ -1641,7 +1668,7 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
         "blank_columns": int(blank.sum()),
         "blank_edge": bool(blank[::bank_cols].any() or blank[bank_cols - 1::bank_cols].any()),
         "uncertain_count": len(unsure),
-        "uncertain": [{"row": int(r), "col": int(c), "read": int(read[r, c]),
+        "uncertain": [{"row": int(r), "col": int(c), "read": int(settled[r, c]),
                        "confidence": round(abs(float(z[r, c])), 2),
                        "oddness": round(float(oddness[r, c]), 1)} for r, c in unsure],
         "column_x": [round(float(v), 1) for v in across.mean(axis=0)],
@@ -1657,9 +1684,16 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
         report["photos_disagree"] = int(differ.sum())
     if layout in CODE_LAYOUTS:
         report["code_check"] = _check_code(bits)
+    if parity:
+        odd, count, axis = parity
+        words = (bits if axis == "rows" else bits.T).reshape(count, -1)
+        report["parity_failed"] = int((words.sum(axis=0) % 2 != odd).sum())
+        report["parity_words"] = words.shape[1]
+        report["parity_repaired"] = [{"row": int(r), "col": int(c), "read": int(read[r, c])}
+                                     for r, c in np.argwhere(settled != read)]
     if dump:
         report["matches_dump"] = flips is not None
-        report["repaired"] = [{"row": r, "col": c, "read": int(read[r, c]), "now": int(bits[r, c])}
+        report["repaired"] = [{"row": r, "col": c, "read": int(settled[r, c]), "now": int(bits[r, c])}
                               for r, c in flips or []]
         report["sha1"] = hashlib.sha1(data).hexdigest()
     if layout == "solve":
@@ -1709,6 +1743,9 @@ def main():
     p.add_argument("--dump", nargs=2, metavar=("CRC", "SHA1"),
                    help="checksums of a known dump, as MAME lists them: search for the few misread "
                         "bits that make rom.bin match")
+    p.add_argument("--parity", nargs=3, metavar=("KIND", "BITS", "AXIS"),
+                   help="for words with a parity bit: odd or even, the bits per word with that bit, and "
+                        "rows or cols, whichever is split into one block per bit; corrects misread bits")
     p.add_argument("--ledger", type=Path, metavar="FILE",
                    help="list of photos already processed (CSV): stop if this one is in it, else add it")
     p.add_argument("--again", action="store_true", help="read the photo even if --ledger lists it")
@@ -1721,7 +1758,7 @@ def main():
         _, _, report = read_rom(args.image, args.out, args.rows, args.cols, args.box,
                                 args.invert, args.layout, args.column_gap, args.known, args.pairs,
                                 args.dump, args.corners,
-                                [(path, *map(int, place)) for path, *place in args.also])
+                                [(path, *map(int, place)) for path, *place in args.also], args.parity)
     except ValueError as error:
         p.error(str(error))
     if args.ledger:
@@ -1763,6 +1800,9 @@ def main():
         if code["load_page"]:
             print(f"code check, {name}: {code['then_branch']:.0%} of {code['load_page']} load page "
                   "instructions are followed by a branch")
+    if args.parity:
+        print(f"parity: {len(report['parity_repaired'])} bits changed, {report['parity_failed']} of "
+              f"{report['parity_words']} words still fail; two errors in a word go unseen")
     if args.dump:
         print(f"rom.bin matches the known dump; {len(report['repaired'])} bits changed, see rom.json"
               if report["matches_dump"] else

@@ -12,7 +12,7 @@ from die2rom.rom import (ALIKE, CHIP_LAYOUTS, LOCAL_GAIN, N, ODD, PAIR_LAYOUTS, 
                          _check_halves, _features, _find_grid, _local_contrast, _outvote_dirt, _relearn, d8041_bytes,
                          _file_cells, _tilt, _to_file, code_check, dmg_bytes,
                          flatten, hp35_words, mk51_words, msp430_bytes, myk82_words, parse_dump,
-                         parse_known, read_bits, read_pairs, read_rom, repair_bits, solve_layout, tms0980_words, tms1000_bytes, tms1000c_bytes,
+                         parse_known, parse_parity, read_bits, read_pairs, read_rom, repair_bits, solve_layout, tms0980_words, tms1000_bytes, tms1000c_bytes,
                          tms1400_bytes, tms1700_bytes, ucom4_bytes, verilog, z8611_bytes)
 
 
@@ -980,6 +980,33 @@ def test_repair_starts_at_the_doubtful_cells():
         doubt[r, c] = 2
     dump = parse_dump(*_dump(bits, "tms0980"))
     assert repair_bits(spoiled, doubt, "tms0980", dump) == wrong
+
+
+@pytest.mark.parametrize("axis", ["rows", "cols"])
+def test_parity_repairs_the_read(tmp_path, monkeypatch, axis):
+    bits = _bits(72, 128, seed=24)
+    bits[-8:] ^= bits.reshape(9, 8, 128).sum(axis=0) % 2 == 0
+    if axis == "cols":
+        bits = bits.T
+    z = np.where(bits, 1.0, -1.0)
+    wrong = [(3, 5), (20, 70), (63, 71)]
+    for r, c in wrong:
+        z[r, c] *= -0.2
+    rows, cols = bits.shape
+    read = (z, np.arange(cols) * 10, np.arange(rows) * 10, np.ones(bits.shape), [])
+    monkeypatch.setattr("die2rom.rom.read_bits", lambda *_: read)
+    cv2.imwrite(str(tmp_path / "die.png"), np.zeros((rows * 10, cols * 10, 3), np.uint8))
+    got, _, report = read_rom(tmp_path / "die.png", tmp_path, rows, cols, parity=("odd", "9", axis))
+    assert (got == bits).all() and report["parity_failed"] == 0 and report["parity_words"] == 1024
+    assert [(f["row"], f["col"]) for f in report["parity_repaired"]] == wrong
+    assert (tmp_path / "rom.bin").read_bytes() == np.packbits(bits, axis=1).tobytes()
+
+
+@pytest.mark.parametrize("parity", [("none", "9", "rows"), ("odd", "x", "rows"), ("odd", "9", "words"),
+                                    ("odd", "1", "rows"), ("odd", "9", "cols")])
+def test_bad_parity_fails(parity):
+    with pytest.raises(ValueError, match="--parity"):
+        parse_parity(*parity, (72, 128))
 
 
 @pytest.mark.parametrize("dump", [("123", "0" * 40), ("0" * 8, "0" * 39), ("0" * 8, "g" * 40)])

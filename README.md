@@ -124,6 +124,18 @@ cells, 3 there and any 2 others, or 6 among the 120 most doubtful and any one ot
 `repaired` in `rom.json`; the SHA-1 leaves no doubt about them, but they come from the dump, not from the photo.
 The search takes seconds, or a minute or more where it fails. On 7 TI chips with 1 to 7 wrong bits it found all of them.
 
+If the words have a parity bit, `--parity odd 9 rows` corrects misread bits without a dump: here 9 bits per word, with
+all first bits in the top ninth of the rows (`cols`: of the columns). How often parity fails for cells that look alike
+to the reader tells how far to trust them, and in a word that fails the likeliest bit is changed. The uncertain list
+then holds the cells that parity leaves open. Two errors in one word go unseen.
+It refuses to run if fewer than 60% of the words pass, as chance alone gives half. On a dirty photo of an IBM ROM
+([Ken Shirriff](https://www.righto.com/2021/03/two-dies-in-one-package-teardown-of.html), 18,432 bits) the differences
+from the final version fell from 307 to 123, 117 of them listed as uncertain. That version was itself settled with
+parity and may hold about 45 wrong bits.
+
+The contents alone do not give the address order. Repeated word sequences were tried as a guide: in all 9 pieces tested,
+from 7 chips, some wrong order had more repeats than the right one. Trace the decoders first.
+
 - `rom.v`: synchronous Verilog ROM; `rom.bin`: the same contents as bytes
 - `rom_bits.txt`: the bits as they lie on the die, 1 for a mark
 - `rom_overlay.png`: what was read; cyan is a mark, black a blank, magenta uncertain. **Always check it.**

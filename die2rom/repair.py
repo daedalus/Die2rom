@@ -1,7 +1,10 @@
-"""Find the few misread bits of a ROM from the checksums of a known dump.
+"""Find the few misread bits of a ROM from the checksums of a known dump, or from parity bits.
 
 A CRC-32 is linear: each flipped bit changes it by a fixed pattern. So sets of flips
 are looked up by what they add up to, and the SHA-1 settles which set is right.
+
+A parity bit only tells that a word holds an odd number of errors. How often parity fails
+in words with such cells tells how far each kind of cell can be trusted.
 """
 import hashlib
 import zlib
@@ -15,6 +18,12 @@ REACH = 32768          # most doubtful bits of which any two may be wrong as wel
 ONE_MORE = (40, 120)   # most doubtful bits of which 6 may be wrong beside any one other
 CHUNK = 1 << 23        # pairs looked up at a time
 INDEX_BITS = 27        # leading CRC bits of the quick test that rules out most pairs
+PARITY_HOLDS = 0.6     # share of words that must pass, where chance gives half
+PARITY_DOUBT = 0.05    # chance of error from which a cell is uncertain
+PARITY_SURE = (0.2, 0.4, 0.6, 0.8, 0.95)  # confidence that parts the kinds of cells
+PARITY_ODDNESS = (2.0, 4.0)               # and how odd they look
+PARITY_START = 0.02    # first guess of the share of errors
+PARITY_ROUNDS = 200    # times the shares are worked out anew
 
 
 def bit_effects(size):
@@ -126,3 +135,34 @@ def find_flips(data, crc, sha1, order):
                 if found is not None:
                     return found
     return None
+
+
+def _given_parity(chance, failed):
+    """Chance of error of each cell, once it is known whether its word (a column) failed."""
+    even = np.prod(1 - 2 * chance, axis=0)
+    others = even / (1 - 2 * chance)
+    failing = chance * (1 + others) / np.maximum(1 - even, 1e-12)
+    passing = chance * (1 - others) / (1 + even)
+    return np.where(failed, failing, passing)
+
+
+def parity_errors(bits, sure, oddness, odd):
+    """Chance that each cell is misread, from the parity of the words (columns of bits).
+
+    sure is the reader's confidence in each cell and oddness how unlike others it looks.
+    """
+    failed = bits.sum(axis=0) % 2 != odd
+    if 1 - failed.mean() < PARITY_HOLDS:
+        raise ValueError(f"only {1 - failed.mean():.0%} of the words have the right parity, where chance "
+                         "gives half: check --parity and the read")
+    # Cells that look alike to the reader share one error rate, marks and blanks apart.
+    kind = np.digitize(sure, PARITY_SURE) * (len(PARITY_ODDNESS) + 1) + np.digitize(oddness, PARITY_ODDNESS)
+    kind = kind * 2 + bits
+    count = np.bincount(kind.ravel())
+    rate = np.full(len(count), PARITY_START)
+    for _ in range(PARITY_ROUNDS):
+        chance = _given_parity(rate[kind], failed)
+        wrong = np.bincount(kind.ravel(), chance.ravel())
+        # Kept off 0 and one half, where a kind could no longer learn or would say nothing.
+        rate = np.clip(wrong / np.maximum(count, 1), 1e-5, 0.49)
+    return _given_parity(rate[kind], failed)

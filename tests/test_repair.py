@@ -4,7 +4,7 @@ import zlib
 import numpy as np
 import pytest
 
-from die2rom.repair import POOL, bit_effects, find_flips
+from die2rom.repair import PARITY_DOUBT, POOL, bit_effects, find_flips, parity_errors
 
 
 def _spoil(data, flips):
@@ -50,3 +50,60 @@ def test_crc_alone_is_not_believed():
     data, order = rng.bytes(32), rng.permutation(256)
     spoiled = _spoil(data, [int(order[4])])
     assert find_flips(spoiled, zlib.crc32(data), hashlib.sha1(b"other").hexdigest(), order) is None
+
+
+def _words(count=9, words=1024, seed=5):
+    """Words in columns, each with an odd number of 1s."""
+    bits = np.random.default_rng(seed).random((count, words)) < 0.4
+    bits[-1] ^= bits.sum(axis=0) % 2 == 0
+    return bits
+
+
+def _misread(bits, seed=6, dirty=0.03, wrong=0.4):
+    """Spoil cells under dirt, which are less sure than clean ones but not all wrong."""
+    rng = np.random.default_rng(seed)
+    dirt = rng.random(bits.shape) < dirty
+    spoiled = bits ^ (dirt & (rng.random(bits.shape) < wrong))
+    return spoiled, np.where(dirt, 0.6, 1.0), dirt
+
+
+def test_parity_finds_misread_bits():
+    truth = _words()
+    spoiled, sure, dirt = _misread(truth)
+    chance = parity_errors(spoiled, sure, np.ones(truth.shape), odd=True)
+    fixed = spoiled ^ (chance > 0.5)
+    # Measured: 112 bits wrong before, 25 after, all 25 of them left in doubt.
+    assert (spoiled != truth).sum() > 80
+    assert (fixed != truth).sum() < 30
+    left = np.minimum(chance, 1 - chance)[fixed != truth]
+    assert (left > PARITY_DOUBT).mean() > 0.9
+
+
+def test_parity_leaves_a_clean_read_alone():
+    truth = _words(seed=7)
+    chance = parity_errors(truth, np.ones(truth.shape), np.ones(truth.shape), odd=True)
+    assert (chance <= PARITY_DOUBT).all()
+
+
+@pytest.mark.parametrize("odd", [True, False])
+def test_words_without_parity_are_refused(odd):
+    # Falsification: random words fit either parity half of the time, which proves nothing.
+    bits = np.random.default_rng(8).random((9, 1024)) < 0.4
+    with pytest.raises(ValueError, match="parity"):
+        parity_errors(bits, np.ones(bits.shape), np.ones(bits.shape), odd)
+
+
+def test_wrong_parity_is_refused():
+    # Adversarial: the words have parity, but the opposite one.
+    truth = _words()
+    with pytest.raises(ValueError, match="parity"):
+        parity_errors(truth, np.ones(truth.shape), np.ones(truth.shape), odd=False)
+
+
+def test_two_errors_in_a_word_go_unseen():
+    # Adversarial: parity holds again after two errors, so nothing may be claimed fixed.
+    truth = _words()
+    spoiled = truth.copy()
+    spoiled[[2, 5], 40] ^= True
+    chance = parity_errors(spoiled, np.ones(truth.shape), np.ones(truth.shape), odd=True)
+    assert not (chance > 0.5).any()

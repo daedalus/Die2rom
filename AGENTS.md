@@ -90,6 +90,7 @@ writes them as a Verilog ROM.
 33. When implementing a confidence rule or threshold, verify it against the existing
     synthetic fixtures and record the measured effect in a test rather than guessing.
 34. If you find code, see what can be cannibalized to help our extraction.
+35. **Always update the program with the learnings.**
 
 ## Key Files
 
@@ -98,7 +99,7 @@ writes them as a Verilog ROM.
 | `die2rom/cli.py` | argparse entry point (`python -m die2rom.cli IMAGE ...`) |
 | `die2rom/pipeline.py` | Tiled die-photo analysis: tiling, tilt/leveling, periodicity map, region proposal, coarse/large-cell passes, confidence grading, output writing, Verilog scaffold |
 | `die2rom/rom.py` | mask ROM reader (`python -m die2rom.rom`): grid fit, bit classification, local contrast for fading marks, second pass taught by the first, vote that finds marks under dirt, shared contacts (`--pairs`), several banks (one `--box` or `--corners` each), chip layouts, layout solver ported from zorrom, code check, tilted photos (`--corners`), Verilog ROM |
-| `die2rom/repair.py` | finds the few misread bits from the CRC-32 and SHA-1 of a known dump (`--dump`) |
+| `die2rom/repair.py` | finds the few misread bits from the CRC-32 and SHA-1 of a known dump (`--dump`), or from parity bits (`--parity`) |
 | `die2rom/combine.py` | several photos of one die (`--also`): lines them up, picks the surest read per cell; stitches parts (`python -m die2rom.combine`) |
 | `die2rom/crawl.py` | die photo crawler (`python -m die2rom.crawl`): standard library only, keeps to robots.txt |
 | `die2rom/ledger.py` | list of processed photos by SHA-1 (`python -m die2rom.ledger`); used by `rom.py` and `crawl.py --ledger` |
@@ -107,7 +108,7 @@ writes them as a Verilog ROM.
 | `tests/test_combine.py` | tests of combining and stitching photos |
 | `tests/test_crawl.py` | crawler tests over a pretend web; they never go online |
 | `tests/test_ledger.py` | ledger tests |
-| `tests/test_repair.py` | checksum search tests |
+| `tests/test_repair.py` | checksum search and parity tests |
 | `tests/test_rom.py` | ROM reader and solver tests over synthetic arrays |
 | `requirements.txt` | runtime deps: numpy, opencv-python, Pillow |
 
