@@ -97,13 +97,15 @@ writes them as a Verilog ROM.
 |------|---------|
 | `die2rom/cli.py` | argparse entry point (`python -m die2rom.cli IMAGE ...`) |
 | `die2rom/pipeline.py` | Tiled die-photo analysis: tiling, tilt/leveling, periodicity map, region proposal, coarse/large-cell passes, confidence grading, output writing, Verilog scaffold |
-| `die2rom/rom.py` | mask ROM reader (`python -m die2rom.rom`): grid fit, bit classification, local contrast for fading marks, second pass taught by the first, vote that finds marks under dirt, shared contacts (`--pairs`), several banks (one `--box` each), chip layouts, layout solver ported from zorrom, Verilog ROM |
+| `die2rom/rom.py` | mask ROM reader (`python -m die2rom.rom`): grid fit, bit classification, local contrast for fading marks, second pass taught by the first, vote that finds marks under dirt, shared contacts (`--pairs`), several banks (one `--box` each), chip layouts, layout solver ported from zorrom, code check, tilted photos (`--corners`), Verilog ROM |
+| `die2rom/repair.py` | finds the few misread bits from the CRC-32 and SHA-1 of a known dump (`--dump`) |
 | `die2rom/crawl.py` | die photo crawler (`python -m die2rom.crawl`): standard library only, keeps to robots.txt |
 | `die2rom/ledger.py` | list of processed photos by SHA-1 (`python -m die2rom.ledger`); used by `rom.py` and `crawl.py --ledger` |
 | `die2rom/__init__.py` | package version |
 | `tests/test_pipeline.py` | unit and integration tests over synthetic die images |
 | `tests/test_crawl.py` | crawler tests over a pretend web; they never go online |
 | `tests/test_ledger.py` | ledger tests |
+| `tests/test_repair.py` | checksum search tests |
 | `tests/test_rom.py` | ROM reader and solver tests over synthetic arrays |
 | `requirements.txt` | runtime deps: numpy, opencv-python, Pillow |
 
