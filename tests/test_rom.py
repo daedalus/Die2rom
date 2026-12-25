@@ -1,15 +1,19 @@
+import hashlib
 import json
 import shutil
 import subprocess
+import zlib
 
 import cv2
 import numpy as np
 import pytest
 
 from die2rom.rom import (ALIKE, CHIP_LAYOUTS, LOCAL_GAIN, N, ODD, PAIR_LAYOUTS, POOR, RELEARN_LIMIT, UNSURE,
-                         _check_halves, _features, _find_grid, _local_contrast, _outvote_dirt, _relearn, myk82_words,
-                         parse_known, read_bits, read_pairs, read_rom, solve_layout, tms0980_words, tms1000_bytes, tms1000c_bytes,
-                         tms1400_bytes, tms1700_bytes, verilog)
+                         _check_halves, _features, _find_grid, _local_contrast, _outvote_dirt, _relearn, d8041_bytes,
+                         _file_cells, _tilt, _to_file, code_check, dmg_bytes,
+                         flatten, hp35_words, mk51_words, msp430_bytes, myk82_words, parse_dump,
+                         parse_known, read_bits, read_pairs, read_rom, repair_bits, solve_layout, tms0980_words, tms1000_bytes, tms1000c_bytes,
+                         tms1400_bytes, tms1700_bytes, ucom4_bytes, verilog, z8611_bytes)
 
 
 def _bits(rows, cols, seed=0, share=0.4):
@@ -274,8 +278,52 @@ def test_myk82_layout():
     assert words[0] == 1 and words[31] == 1 and words[255 * 16] == 1 << 31
 
 
+# Marked cells and the words they must give, worked out by hand. The orders come from reads that
+# match a dump or listing; the Z8611's from its published decoder.
+PLACES = {
+    # Page 14 is leftmost, page 0 rightmost; the address counts up from the bottom row.
+    "ucom4": (ucom4_bytes, 2048, [(127, 0), (126, 15), (0, 127)], {14 * 128: 0x80, 1: 0x80, 127: 1}),
+    # Blocks 8 to 15, then 7 down to 0.
+    "d8041": (d8041_bytes, 1024, [(0, 0), (63, 15), (5, 112 + 8)], {8 * 64: 0x80, 63: 0x80, 7 * 64 + 5: 1}),
+    "dmg": (dmg_bytes, 256, [(0, 0), (1, 0), (0, 127)], {0: 0x80, 1: 0x80, 240: 1}),
+    # Two bytes of a word lie side by side, the low one to the right.
+    "msp430": (msp430_bytes, 1024, [(0, 15), (0, 7), (63, 112)], {0: 0x80, 1: 0x80, 1023: 1}),
+    "mk51": (mk51_words, 1024, [(0, 0), (1, 351), (63, 1)], {0: 1, 15 * 64 + 1: 1 << 21, 127: 1}),
+    # Bits run up in tens of 8 columns from the right; words run down the rows.
+    "hp35": (hp35_words, 256, [(0, 0), (31, 79), (1, 1)], {0: 1, 255: 1 << 9, 9: 1}),
+    # The first two rows are the maker's test ROM; rows 4 and 5 are swapped.
+    "z8611": (z8611_bytes, 4096, [(0, 0), (2, 30), (5, 128 + 1), (4, 0)], {0: 1, 64: 0x10, 96 + 15: 1}),
+}
+
+
+@pytest.mark.parametrize("name", PLACES)
+def test_chip_layout_places(name):
+    reorder, size, cells, expected = PLACES[name]
+    bits = np.zeros(SHAPES[name], bool)
+    bits[tuple(np.transpose(cells))] = True
+    words = reorder(bits)
+    assert len(words) == size
+    assert {int(a): int(words[a]) for a in np.flatnonzero(words)} == expected
+
+
+def test_same_size_layouts_differ():
+    # Falsification: these arrays have one size, so only the order tells the chips apart.
+    same = [n for n in CHIP_LAYOUTS if SHAPES[n] == (64, 128)]
+    bits = _bits(64, 128, seed=13)
+    assert len(same) >= 4
+    assert len({CHIP_LAYOUTS[n][0](bits).tobytes() for n in same}) == len(same)
+
+
+def test_z8611_needs_the_test_rows():
+    # Adversarial: a box without the two test ROM rows would shift every address.
+    with pytest.raises(ValueError, match="z8611"):
+        z8611_bytes(np.zeros((128, 256), bool))
+
+
 SHAPES = {"tms1000": (64, 128), "tms1000c": (64, 128), "tms1400": (128, 256),
-          "tms1700": (32, 128), "tms0980": (128, 144), "myk82": (256, 544)}
+          "tms1700": (32, 128), "tms0980": (128, 144), "myk82": (256, 544),
+          "ucom4": (128, 128), "d8041": (64, 128), "dmg": (16, 128), "msp430": (64, 128),
+          "mk51": (64, 352), "hp35": (32, 80), "z8611": (130, 256)}
 
 
 @pytest.mark.parametrize("name", CHIP_LAYOUTS)
@@ -288,6 +336,8 @@ def test_chip_layout_uses_every_cell_once(name):
                 for k in range(18))
     if name == "myk82":
         cells = cells[:, (np.arange(544) % 34 > 0) & (np.arange(544) % 34 < 33)]   # no guards
+    if name == "z8611":
+        cells = cells[2:]   # no test ROM
     assert sorted(found.ravel()) == sorted(cells.ravel())
 
 
@@ -877,3 +927,160 @@ def test_reads_marks_with_a_dirty_middle():
         cv2.circle(photo, (int(xs[c]), int(ys[r])), 3, (15, 25, 30), -1)
     z, *_ = read_bits(photo, 64, 128)
     assert dirty.sum() >= 15 and ((z > 0) == bits).all()
+
+
+def _dump(bits, layout):
+    data = _to_file(bits, layout)
+    return f"{zlib.crc32(data):08x}", hashlib.sha1(data).hexdigest()
+
+
+@pytest.mark.parametrize("layout", ["raw", *CHIP_LAYOUTS])
+def test_file_cells_undo_the_layout(layout):
+    shape = SHAPES.get(layout, (10, 13))
+    bits = _bits(*shape, seed=20)
+    cells = _file_cells(shape, layout)
+    data = np.frombuffer(_to_file(bits, layout), np.uint8)
+    stored = np.unpackbits(data[:, None], axis=1, bitorder="little").ravel() > 0
+    # Padding is never set and never offered for repair.
+    assert not stored[cells < 0].any()
+    assert (stored[cells >= 0] == bits.ravel()[cells[cells >= 0]]).all()
+
+
+def test_dump_repairs_misread_bits(tmp_path, monkeypatch):
+    bits = _bits(64, 128, seed=21)
+    z = np.where(bits, 1.0, -1.0)
+    wrong = [(3, 5), (20, 100), (63, 127)]
+    for r, c in wrong:
+        z[r, c] *= -0.2
+    read = (z, np.arange(128) * 10, np.arange(64) * 10, np.ones(bits.shape), [])
+    monkeypatch.setattr("die2rom.rom.read_bits", lambda *_: read)
+    cv2.imwrite(str(tmp_path / "die.png"), np.zeros((640, 1280, 3), np.uint8))
+    got, _, report = read_rom(tmp_path / "die.png", tmp_path, 64, 128, layout="tms1000",
+                              dump=_dump(bits, "tms1000"))
+    assert (got == bits).all() and report["matches_dump"]
+    assert [(f["row"], f["col"]) for f in report["repaired"]] == wrong
+    assert all(f["read"] != f["now"] for f in report["repaired"])
+    assert (tmp_path / "rom.bin").read_bytes() == tms1000_bytes(bits).tobytes()
+
+    # Falsification: another chip's checksums must leave the read alone and say so.
+    other = _dump(_bits(64, 128, seed=22), "tms1000")
+    monkeypatch.setattr("die2rom.repair.ONE_MORE", (20,))   # the full search takes half a minute
+    got, _, report = read_rom(tmp_path / "die.png", tmp_path, 64, 128, layout="tms1000", dump=other)
+    assert (got == (z > 0)).all() and not report["matches_dump"] and not report["repaired"]
+    assert "Not verified" in (tmp_path / "rom.v").read_text()
+
+
+def test_repair_starts_at_the_doubtful_cells():
+    # Adversarial: six errors can only be found together if the doubt puts them first.
+    bits = _bits(128, 144, seed=23)
+    spoiled, doubt = bits.copy(), np.zeros(bits.shape)
+    wrong = [(0, 0), (5, 143), (60, 70), (61, 70), (100, 3), (127, 143)]
+    for r, c in wrong:
+        spoiled[r, c] ^= True
+        doubt[r, c] = 2
+    dump = parse_dump(*_dump(bits, "tms0980"))
+    assert repair_bits(spoiled, doubt, "tms0980", dump) == wrong
+
+
+@pytest.mark.parametrize("dump", [("123", "0" * 40), ("0" * 8, "0" * 39), ("0" * 8, "g" * 40)])
+def test_bad_checksums_fail(dump):
+    with pytest.raises(ValueError, match="--dump"):
+        parse_dump(*dump)
+
+
+def test_code_check_tells_the_order():
+    # A page of load page and branch in turn, in the order the counter runs.
+    steps = [0]
+    while len(steps) < 64:
+        at = steps[-1]
+        new = 1 if at == 0x1F else 0 if at == 0x3F else 1 - ((at >> 5 ^ at >> 4) & 1)
+        steps.append((at << 1 | new) & 63)
+    assert len(set(steps)) == 64
+    page = np.zeros(64, np.uint8)
+    page[steps[::2]], page[steps[1::2]] = 0x15, 0x80
+    assert code_check(np.tile(page, 16)) == (512, 1.0)
+    # Falsification: the same bytes counted straight up are not followed by a branch as often.
+    assert code_check(np.tile(page[np.argsort(steps)], 16))[1] < 0.9
+    # Adversarial: an empty ROM has nothing to count.
+    assert code_check(np.zeros(1024, np.uint8)) == (0, None)
+
+
+def _tilted(bits, degrees):
+    """A photo turned about its middle, and where the corners of the array went."""
+    photo = _photo(bits)
+    h, w = photo.shape[:2]
+    pad = 80
+    photo = cv2.copyMakeBorder(photo, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
+    turn = cv2.getRotationMatrix2D((w / 2 + pad, h / 2 + pad), degrees, 1)
+    corners = np.array([[(pad, pad), (pad + w, pad), (pad + w, pad + h), (pad, pad + h)]], float)
+    return (cv2.warpAffine(photo, turn, photo.shape[1::-1], borderMode=cv2.BORDER_REPLICATE),
+            cv2.transform(corners, turn)[0].round().astype(int))
+
+
+@pytest.mark.parametrize("degrees", [-3, 2])
+def test_corners_straighten_a_tilted_photo(tmp_path, degrees):
+    bits = _bits(16, 48, seed=24)
+    photo, corners = _tilted(bits, degrees)
+    cv2.imwrite(str(tmp_path / "die.png"), photo)
+    got, _, report = read_rom(tmp_path / "die.png", tmp_path / "out", 16, 48,
+                              corners=corners.ravel().tolist())
+    assert (got == bits).all()
+    assert report["corners_xy"] == corners.tolist()
+
+
+def test_bad_corners_fail(tmp_path):
+    image = np.zeros((100, 200, 3), np.uint8)
+    square = [10, 10, 90, 10, 90, 60, 10, 60]
+    assert flatten(image, square).shape == (50, 80, 3)
+    # Adversarial: counterclockwise, crossed, flat and outside.
+    for bad in ([10, 10, 10, 60, 90, 60, 90, 10], [10, 10, 90, 60, 90, 10, 10, 60],
+                [10, 10, 50, 10, 90, 10, 10, 60], [10, 10, 290, 10, 290, 60, 10, 60]):
+        with pytest.raises(ValueError, match="--corners"):
+            flatten(image, bad)
+    cv2.imwrite(str(tmp_path / "die.png"), image)
+    with pytest.raises(ValueError, match="--corners or --box"):
+        read_rom(tmp_path / "die.png", tmp_path, 8, 8, box=(0, 0, 80, 80), corners=square)
+
+
+def test_tilt_is_only_reported_when_there():
+    bits = _bits(32, 64, seed=25)
+    assert _tilt(_photo(bits), 32, 64) == 0
+    photo, _ = _tilted(bits, 1.5)
+    assert _tilt(photo, 32, 64) >= 0.5
+
+
+def test_regression_middle_shows_a_mark_with_odd_edges():
+    # Computer Gin: marks with a bright rim where the others have a dark one read as sure blanks.
+    bits, raw = _outlined_patches(seed=26)
+    first = np.where(bits, 1.0, -1.0)
+    odd = bits & (np.random.default_rng(27).random(bits.shape) < 0.02)
+    rim = np.ones((N, N), bool)
+    rim[2:-2, 2:-2] = False
+    raw[np.flatnonzero(odd)[:, None], rim.nonzero()[0], rim.nonzero()[1]] += 4
+    first[odd] = -0.7
+    z = _outvote_dirt(raw, first)
+    assert odd.sum() >= 30 and (np.abs(z[odd]) < UNSURE).mean() > 0.9
+    # Only a doubt: nothing else changes, and a sure blank stays one.
+    assert (z == first)[~odd].all()
+    first[odd] = -1.0
+    assert (_outvote_dirt(raw, first) == first)[odd].mean() > 0.9
+
+
+@pytest.mark.parametrize("better", [True, False])
+def test_known_gap_is_tried_when_marks_are_left_out(tmp_path, monkeypatch, better):
+    # Game Boy: the grid put its gaps one column early, and only said that marks were left out.
+    bits = _bits(16, 128, seed=29)
+    clear, vague = np.where(bits, 1.0, -1.0), np.where(np.roll(bits, 1, axis=1), 0.5, -0.5)
+    first, second = (vague, clear) if better else (clear, vague)
+    gaps = []
+
+    def read(image, rows, cols, column_gap=None):
+        gaps.append(column_gap)
+        return (second if column_gap else first, np.arange(128) * 10, np.arange(16) * 10,
+                np.ones(bits.shape), ["a column gap"])
+
+    monkeypatch.setattr("die2rom.rom.read_bits", read)
+    cv2.imwrite(str(tmp_path / "die.png"), np.zeros((160, 1280, 3), np.uint8))
+    got, _, report = read_rom(tmp_path / "die.png", tmp_path, 16, 128, layout="dmg")
+    assert gaps == [None, (8, 8)] and (got == bits).all()
+    assert report["column_gap"] == ([8, 8] if better else None)

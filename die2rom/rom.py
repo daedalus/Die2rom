@@ -4,13 +4,16 @@ Works where each programmed cell shows a visible mark (a gate, contact or
 implant). It reads marks, so what a mark means electrically is the user's call.
 """
 import argparse
+import hashlib
 import json
+import re
 from pathlib import Path
 
 import cv2
 import numpy as np
 
-from die2rom import ledger
+from die2rom import combine, ledger, pipeline
+from die2rom.repair import find_flips
 
 N = 9                  # samples per patch side
 PATTERNS = 30          # leading appearance patterns used to tell cells apart
@@ -48,6 +51,8 @@ VOTE_STRANGE = 4.0     # a spot this many spreads from both kinds is dirt and sa
 VOTE_AROUND = 11       # cells across the area whose blanks a cell is compared with
 VOTE_MARK = 0.3        # vote (-1 blank, 1 mark) from which a cell read as blank becomes a mark
 VOTE_DOUBT = 0.2       # and from which it is at least uncertain
+CENTER = 1             # spots around the middle that show a mark whose edges look unusual
+CENTER_SURE = 0.9      # a blank more certain than this is not doubted for its middle
 HIDES = 2.5            # a gap of this many pitches has room for a strap and a line
 LINE_COST = 0.05       # quality that a line moved into such a gap may cost
 WIDE = 1.4             # a gap of this many pitches could hide a line
@@ -69,6 +74,8 @@ MANY_BLANK = 0.1       # share of such columns from which ground lines are hard 
 ALIKE = 0.6             # marks of two banks that look less alike than this were not both read right
 SAME = 0.9             # banks at least this alike need not be read together
 LEADS = 3              # best banks whose grid is tried on all others
+IN_VIEW = 0.99         # share of the array another photo must show where it is read as a whole
+TILTED = 0.5           # warn when a line leaves its row by this many cells across the array
 WORD_BITS = 8          # bits per word the layout solver assembles
 SOLVE_LIST = 10        # best solver candidates kept in rom.json
 # Bit orders tried by the solver, with the names John McMaster's zorrom gives them.
@@ -86,10 +93,17 @@ _TMS_ROWS = [3, 4, 11, 12, 19, 20, 27, 28, 35, 36, 43, 44, 51, 52, 59, 60,
 _TMS1700_ENTRY = [(pc >> 3 & 1) * 32 + (pc >> 4 & 1) * 16 + (pc & 7) for pc in range(32)]
 # TMS0980 family: the row is the exclusive or of these, one per set counter bit.
 _TMS0980_ROW_BITS = (3, 4, 8, 16, 32, 64, 1)
+# uCOM-4: the page held by each of the 16 columns of a block.
+_UCOM4_PAGES = (14, 15, 13, 12, 10, 11, 9, 8, 6, 7, 5, 4, 2, 3, 1, 0)
 
 
 # Where the ground lines sit, as in --column-gap.
-LAYOUT_GAPS = {"tms1000": (16, 8), "tms1000c": (16, 8)}
+LAYOUT_GAPS = {"tms1000": (16, 8), "tms1000c": (16, 8), "dmg": (8, 8)}
+# TMS1000 code: pages of 64 bytes, of which 0x10-0x1F load a page and 0x80 up branch or call.
+CODE_LAYOUTS = ("tms1000", "tms1000c", "tms1400")
+PAGE_BYTES = 64
+LOAD_PAGE = 1          # high half of the opcode
+BRANCH = 0x80
 
 
 def _need(name, fits, size):
@@ -170,11 +184,159 @@ def myk82_words(bits):
     return sum(bits[row, col + 16 * b].astype(np.uint32) << b for b in range(32))
 
 
+def ucom4_bytes(bits):
+    """Reorder a NEC uCOM-4 (D557L, D650C) array (128 x 128) into bytes."""
+    _need("ucom4", bits.shape == (128, 128), "128 rows and 128 columns")
+    address = np.arange(2048)
+    page, pc = address >> 7, address & 127
+    # The address counts up from the bottom row; the high bit is leftmost.
+    col = np.argsort(_UCOM4_PAGES)[page]
+    return _gather(bits, 127 - pc, 7 * 16 + col, 8, -16).astype(np.uint8)
+
+
+def d8041_bytes(bits):
+    """Reorder a NEC D8041A array (64 x 128) into bytes."""
+    _need("d8041", bits.shape == (64, 128), "64 rows and 128 columns")
+    address = np.arange(1024)
+    page, row = address >> 6, address & 63
+    # Blocks 8-15 run left to right, then 7-0; the high bit is leftmost.
+    col = np.where(page < 8, 15 - page, page - 8)
+    return _gather(bits, row, 7 * 16 + col, 8, -16).astype(np.uint8)
+
+
+def dmg_bytes(bits):
+    """Reorder the Game Boy DMG-CPU boot ROM (16 x 128) into bytes."""
+    _need("dmg", bits.shape == (16, 128), "16 rows and 128 columns")
+    address = np.arange(256)
+    # The address runs down each column; the high bit is leftmost.
+    return _gather(bits, address & 15, 7 * 16 + (address >> 4), 8, -16).astype(np.uint8)
+
+
+def msp430_bytes(bits):
+    """Reorder the MSP430F149 boot loader (64 x 128) into bytes, low byte of a word first."""
+    _need("msp430", bits.shape == (64, 128), "64 rows and 128 columns")
+    address = np.arange(1024)
+    word = address >> 1
+    # Low bytes lie in the right half of each block; the high bit is leftmost.
+    col = 7 - (word >> 6) + np.where(address & 1, 0, 8)
+    return _gather(bits, word & 63, 7 * 16 + col, 8, -16).astype(np.uint8)
+
+
+def mk51_words(bits):
+    """Reorder an Elektronika MK51 or Casio FX-2500 array (64 x 352) into 22 bit words."""
+    _need("mk51", bits.shape == (64, 352), "64 rows and 352 columns")
+    address = np.arange(1024)
+    row, col = address & 63, address >> 6
+    return sum(bits[row, col + 16 * b].astype(np.uint32) << b for b in range(22))
+
+
+def hp35_words(bits):
+    """Reorder an HP-35 ROM (1818-0006 type, 32 x 80) into 10 bit words."""
+    _need("hp35", bits.shape == (32, 80), "32 rows and 80 columns")
+    address = np.arange(256)
+    return _gather(bits, address >> 3, address & 7, 10, 8)
+
+
+def z8611_bytes(bits):
+    """Reorder a Zilog Z8611 array (130 x 256) into bytes, without the maker's test ROM."""
+    _need("z8611", bits.shape == (130, 256), "130 rows and 256 columns")
+    # The top two rows are the 64 byte test ROM.
+    address = np.arange(4096) + 64
+    row, word = address >> 5, address & 31
+    # Every second pair of rows is swapped.
+    row = np.where(row & 2, row, row ^ 1)
+    # The five word bits select columns in reverse, and the upper four data bits are mirrored.
+    col = sum((word >> i & 1) << (4 - i) for i in range(5))
+    return sum(bits[row, 32 * b + (col ^ (30 if b < 4 else 1))].astype(np.uint8) << b for b in range(8))
+
+
 # Known chip orders: how to reorder the bits, and the word width.
 CHIP_LAYOUTS = {"tms1000": (tms1000_bytes, 8), "tms1000c": (tms1000c_bytes, 8),
                 "tms1400": (tms1400_bytes, 8), "tms1700": (tms1700_bytes, 8),
-                "tms0980": (tms0980_words, 9), "myk82": (myk82_words, 32)}
+                "tms0980": (tms0980_words, 9), "myk82": (myk82_words, 32),
+                "ucom4": (ucom4_bytes, 8), "d8041": (d8041_bytes, 8), "dmg": (dmg_bytes, 8),
+                "msp430": (msp430_bytes, 8), "mk51": (mk51_words, 22), "hp35": (hp35_words, 10),
+                "z8611": (z8611_bytes, 8)}
 PAIR_LAYOUTS = ("myk82",)  # chips whose contacts each serve two bits
+
+
+def _counter_order():
+    """The order in which a TMS1000 steps through the 64 bytes of a page."""
+    order = [0]
+    while len(order) < PAGE_BYTES:
+        at = order[-1]
+        # The top two bits are compared, except at the ends of the two runs.
+        new = {0x1F: 1, 0x3F: 0}.get(at, (at >> 5 ^ at >> 4) & 1 ^ 1)
+        order.append((at << 1 | new) & 63)
+    return order
+
+
+def code_check(data):
+    """How often a load page instruction is followed by a branch: (count, share or None).
+
+    Real TMS1000 code nearly always does so; bits in a wrong order seldom do.
+    """
+    steps = np.asarray(data).reshape(-1, PAGE_BYTES)[:, _counter_order()]
+    loads = steps[:, :-1] >> 4 == LOAD_PAGE
+    count = int(loads.sum())
+    return count, round(float((steps[:, 1:][loads] >= BRANCH).mean()), 2) if count else None
+
+
+def _check_code(bits):
+    """code_check for every TMS1000 layout that takes an array of this size."""
+    found = {}
+    for name in CODE_LAYOUTS:
+        try:
+            data = CHIP_LAYOUTS[name][0](bits)
+        except ValueError:
+            continue
+        loads, share = code_check(data)
+        found[name] = {"load_page": loads, "then_branch": share}
+    return found
+
+
+def _to_file(bits, layout):
+    """The bytes of rom.bin for these bits, by a chip layout or as they lie on the die."""
+    if layout not in CHIP_LAYOUTS:
+        return np.packbits(bits, axis=1).tobytes()
+    reorder, width = CHIP_LAYOUTS[layout]
+    # Words wider than a byte take two or four, high byte first, as in MAME's files.
+    kind = np.uint8 if width == 8 else ">u2" if width <= 16 else ">u4"
+    return reorder(bits).astype(kind).tobytes()
+
+
+def _file_cells(shape, layout):
+    """Which cell each bit of rom.bin comes from, as [byte * 8 + bit]; -1 for padding."""
+    def file_bits(bits):
+        data = np.frombuffer(_to_file(bits, layout), np.uint8)
+        return np.unpackbits(data[:, None], axis=1, bitorder="little").ravel().astype(int)
+
+    # Send each cell's number through the layout, one binary digit at a time.
+    cells = np.arange(shape[0] * shape[1]).reshape(shape)
+    number = sum(file_bits(cells >> k & 1 > 0) << k for k in range(cells.size.bit_length()))
+    return np.where(file_bits(np.ones(shape, bool)), number, -1)
+
+
+def repair_bits(bits, doubt, layout, dump):
+    """Cells to flip so that rom.bin gets the CRC-32 and SHA-1 in dump, or None.
+
+    doubt is higher for less certain cells.
+    """
+    cells = _file_cells(bits.shape, layout)
+    used = np.flatnonzero(cells >= 0)
+    order = used[np.argsort(-doubt.ravel()[cells[used]], kind="stable")]
+    flips = find_flips(_to_file(bits, layout), *dump, order)
+    if flips is None:
+        return None
+    return sorted((int(cells[i]) // bits.shape[1], int(cells[i]) % bits.shape[1]) for i in flips)
+
+
+def parse_dump(crc, sha1):
+    """Check the two checksums of a known dump; return (CRC-32 as a number, SHA-1)."""
+    crc, sha1 = crc.lower().removeprefix("0x"), sha1.lower()
+    if not re.fullmatch("[0-9a-f]{8}", crc) or not re.fullmatch("[0-9a-f]{40}", sha1):
+        raise ValueError("--dump needs a CRC-32 (8 hex digits) and a SHA-1 (40 hex digits)")
+    return int(crc, 16), sha1
 
 
 def parse_known(text, word_bits=WORD_BITS):
@@ -393,6 +555,11 @@ def _local_contrast(image, cell):
     return cv2.GaussianBlur(contrast, (0, 0), max(0.6, 0.08 * cell))
 
 
+def _by_plane(stack):
+    """The same image, stored channel by channel: OpenCV otherwise copies a channel at each use."""
+    return np.moveaxis(np.ascontiguousarray(np.moveaxis(stack, -1, 0)), 0, -1)
+
+
 def _features(image, cell):
     """Return image channels with shading removed; the last is a signed contrast."""
     h, w = image.shape[:2]
@@ -410,7 +577,8 @@ def _features(image, cell):
     _, axes = np.linalg.eigh(np.cov(wide.reshape(-1, 3)[::7].T))
     contrast = (wide @ axes[:, -1]).astype(np.float32)
     contrast -= np.median(contrast)
-    return np.dstack([near, cv2.GaussianBlur(odd, (0, 0), max(0.6, 0.08 * cell)), contrast])
+    odd = cv2.GaussianBlur(odd, (0, 0), max(0.6, 0.08 * cell))
+    return _by_plane(np.dstack([near, odd, contrast]))
 
 
 def _two_means(values):
@@ -653,6 +821,7 @@ def _outvote_dirt(raw, z):
     # Rate the whole cell and each side of it: -1 is the usual blank, 1 the usual mark.
     down, right = np.indices((N, N)).reshape(2, -1) - N // 2
     rated = []
+    center = votes[:, np.maximum(abs(down), abs(right)) <= CENTER].mean(axis=1)
     for part in (down >= -N, down <= -abs(right), down >= abs(right),
                  right <= -abs(down), right >= abs(down)):
         vote = votes[:, part].mean(axis=1)
@@ -667,6 +836,11 @@ def _outvote_dirt(raw, z):
 
     doubt = (z <= 0) & (whole > VOTE_DOUBT)
     turned = doubt & (whole > VOTE_MARK) & (sides > 0)
+    # Edges can look unusual where the middle still shows a mark; that is only worth a doubt.
+    low, high = np.median(center[blank]), np.median(center[mark])
+    if high > low:
+        middle = _less_shade((2 * (center - low) / (high - low) - 1).reshape(z.shape), z <= 0)
+        doubt |= (z <= 0) & (z > -CENTER_SURE) & (center.reshape(z.shape) > 0) & (middle > 0)
     return np.where(turned, HALF_SURE, np.where(doubt, np.maximum(z, -HALF_SURE), z))
 
 
@@ -814,7 +988,7 @@ def read_bits(image, rows, cols, column_gap=None):
     # Local contrast brings out marks that fade, but can also make a grid half a cell off
     # look clean, so it has to be clearly better.
     if best is None or best[0] < CLEAR:
-        sharper = np.dstack([_local_contrast(image, cell), stack])
+        sharper = _by_plane(np.dstack([_local_contrast(image, cell), stack]))
         found = _find_grid(sharper, rows, cols, cell, column_gap)
         if found and (best is None or found[0] > best[0] + LOCAL_GAIN):
             best, stack = found, sharper
@@ -823,6 +997,29 @@ def read_bits(image, rows, cols, column_gap=None):
     _, z, xs, ys, oddness, missed = _close_gap(stack, best, cell)
     raw = _patches(stack, xs, ys, cell)
     return _check_halves(raw, _outvote_dirt(raw, _relearn(raw, z))), xs, ys, oddness, missed
+
+
+def read_on_grid(image, xs, ys):
+    """Read cells whose places are known from another photo; returns (confidence, oddness)."""
+    cell = min(np.median(np.diff(xs)), np.median(np.diff(ys)))
+    if cell > MAX_CELL:
+        factor = MAX_CELL / cell
+        small = cv2.resize(image, None, fx=factor, fy=factor, interpolation=cv2.INTER_AREA)
+        return read_on_grid(small, (xs + 0.5) * factor - 0.5, (ys + 0.5) * factor - 0.5)
+    best = None
+    plain = _features(image, cell)
+    for sharpen in (False, True):
+        stack = _by_plane(np.dstack([_local_contrast(image, cell), plain])) if sharpen else plain
+        raw = _patches(stack, xs, ys, cell)
+        found = _classify_lines(raw, (len(ys), len(xs)))
+        if found and (best is None or _quality(found[1]) > best[0] + LOCAL_GAIN):
+            best = _quality(found[1]), raw, found[1], found[3]
+        if best and best[0] >= CLEAR:
+            break
+    if best is None:
+        raise ValueError("the cells do not fall into two kinds")
+    _, raw, z, oddness = best
+    return _check_halves(raw, _outvote_dirt(raw, _relearn(raw, z))), oddness
 
 
 def _slope(response, limit=MAX_SLOPE):
@@ -1212,6 +1409,82 @@ def read_banks(image, boxes, rows, cols, column_gap=None, pairs=False):
             [_quality(bank) for bank in z], alike)
 
 
+def flatten(image, corners):
+    """Cut out the array between four corners and straighten it.
+
+    corners are (x, y) of the outer edge, clockwise from the top left as the array is to
+    be read, so that a tilted, turned or skewed photo comes out upright.
+    """
+    quad = np.array(corners, np.float32).reshape(4, 2)
+    h, w = image.shape[:2]
+    if (quad < 0).any() or (quad > (w, h)).any():
+        raise ValueError(f"--corners must lie inside the {w} x {h} image")
+    # Clockwise corners of a proper four-sided shape all turn the same way.
+    sides = np.roll(quad, -1, axis=0) - quad
+    after = np.roll(sides, -1, axis=0)
+    if (sides[:, 0] * after[:, 1] - sides[:, 1] * after[:, 0] <= 0).any():
+        raise ValueError("--corners must go clockwise from the top left corner")
+    top, right, bottom, left = np.hypot(*sides.T)
+    w, h = round(float(top + bottom) / 2), round(float(left + right) / 2)
+    upright = np.array([(0, 0), (w, 0), (w, h), (0, h)], np.float32)
+    # Corners mark edges of pixels, but OpenCV counts from their centers.
+    matrix = cv2.getPerspectiveTransform(quad - 0.5, upright - 0.5)
+    return cv2.warpPerspective(image, matrix, (w, h), borderMode=cv2.BORDER_REPLICATE)
+
+
+def _read_also(image, box, xs, ys, path, place, column_gap, pairs):
+    """Read another photo of the array: (confidence, oddness), NaN for cells it does not show.
+
+    place is its own box or corners, or empty to line it up with the first photo.
+    """
+    other = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    if other is None:
+        raise ValueError(f"cannot read image: {path}")
+    if len(place) == 4:
+        x, y, w, h = place
+        place = [x, y, x + w, y, x + w, y + h, x, y + h]
+    if place:
+        other = flatten(other, place)
+        z, _, _, oddness, _ = (read_pairs(other, len(ys), len(xs)) if pairs else
+                               read_bits(other, len(ys), len(xs), column_gap))
+        return z, oddness
+    matrix = combine.align(image, other)
+    if matrix is None:
+        raise ValueError(f"{path} does not line up with the first photo; give its box or corners")
+    # Only the array matters from here on.
+    x, y, w, h = box
+    brought, seen = combine.bring(other, matrix @ np.array([[1, 0, x], [0, 1, y], [0, 0, 1.0]]), (w, h))
+    if pairs:
+        # Shared contacts are found as a whole, so all of them must be in view.
+        if seen.mean() < IN_VIEW:
+            raise ValueError(f"{path} must show the whole array with --pairs")
+        z, new_xs, new_ys, oddness, _ = read_pairs(brought, len(ys), len(xs))
+        # Its grid may have started a line off; the places tell by how many.
+        down, right = (int(round(np.median(new - old) * (len(old) - 1) / (old[-1] - old[0])))
+                       for new, old in ((new_ys.mean(axis=1), ys - y), (new_xs.mean(axis=0), xs - x)))
+        return combine.slide(z, down, right), combine.slide(oddness, down, right)
+    xs, ys = xs - x, ys - y
+    z, oddness = np.full((2, len(ys), len(xs)), np.nan)
+    part = combine.in_view(seen, xs, ys)
+    if part is None:
+        raise ValueError(f"{path} shows too little of the array")
+    r0, r1, c0, c1 = part
+    # Cut to the cells in view, so that what lies outside does not count.
+    pitch = np.median(np.diff(xs)), np.median(np.diff(ys))
+    left, top = max(0, int(xs[c0] - pitch[0])), max(0, int(ys[r0] - pitch[1]))
+    right, bottom = int(xs[c1 - 1] + pitch[0]) + 2, int(ys[r1 - 1] + pitch[1]) + 2
+    z[r0:r1, c0:c1], oddness[r0:r1, c0:c1] = read_on_grid(
+        brought[top:bottom, left:right], xs[c0:c1] - left, ys[r0:r1] - top)
+    return z, oddness
+
+
+def _tilt(image, rows, cols):
+    """How many cells a line leaves its row or column by, from one side to the other."""
+    h, w = image.shape[:2]
+    slope = abs(np.tan(np.radians(pipeline.estimate_tilt(image))))
+    return round(float(max(slope * w * rows / h, slope * h * cols / w)), 1)
+
+
 def _overlay(image, z, doubt, xs, ys):
     """Draw what was read: cyan = mark, black = blank, magenta = unsure."""
     xs, ys = _grid(xs, ys)
@@ -1227,11 +1500,20 @@ def _overlay(image, z, doubt, xs, ys):
 
 
 def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="raw",
-             column_gap=None, known=None, pairs=False):
+             column_gap=None, known=None, pairs=False, dump=None, corners=None, also=()):
     # Check the known words and the array size before the slow read.
     if layout == "solve" and not known:
         raise ValueError("--layout solve needs --known")
     constraints = parse_known(known) if layout == "solve" else None
+    if dump and layout == "solve":
+        raise ValueError("--dump needs a fixed order, not --layout solve")
+    dump = parse_dump(*dump) if dump else None
+    if corners and box:
+        raise ValueError("give either --corners or --box")
+    if any(len(place) not in (0, 4, 8) for _, *place in also):
+        raise ValueError("--also takes a photo and nothing, its box (4 numbers) or its corners (8)")
+    if also and np.ndim(box) == 2 and len(box) > 1:
+        raise ValueError("--also does not work with several boxes")
     # One box or several; each holds rows x cols bits.
     boxes = [box] if box is not None and np.ndim(box) == 1 else box
     grid = bank_grid(boxes) if boxes else [[None]]
@@ -1246,6 +1528,8 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
     image = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
     if image is None:
         raise ValueError(f"cannot read image: {image_path}")
+    if corners:
+        image = flatten(image, corners)
     h, w = image.shape[:2]
     boxes = [bank for line in grid for bank in line] if boxes else [(0, 0, w, h)]
     for x, y, bw, bh in boxes:
@@ -1255,35 +1539,59 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
         image, boxes, bank_rows, bank_cols, column_gap, pairs)
     # Blank columns do not show where the ground lines are, but the layout may tell.
     blank = (z > 0).mean(axis=0) < BLANK
-    if blank.mean() > MANY_BLANK and not column_gap and len(boxes) == 1 and layout in LAYOUT_GAPS:
-        column_gap = LAYOUT_GAPS[layout]
-        z, across, down, oddness, missed, bank_quality, alike = read_banks(
-            image, boxes, bank_rows, bank_cols, column_gap)
-        blank = (z > 0).mean(axis=0) < BLANK
+    if not column_gap and len(boxes) == 1 and layout in LAYOUT_GAPS and (
+            blank.mean() > MANY_BLANK or "a column gap" in missed):
+        again = read_banks(image, boxes, bank_rows, bank_cols, LAYOUT_GAPS[layout])
+        # Marks left in a gap may only be a strap, so then the clearer read wins.
+        if blank.mean() > MANY_BLANK or again[5][0] > bank_quality[0]:
+            column_gap = LAYOUT_GAPS[layout]
+            z, across, down, oddness, missed, bank_quality, alike = again
+            blank = (z > 0).mean(axis=0) < BLANK
+    # Other photos show cells that dust or blur hides in this one.
+    reads, photos = [(z, oddness)], []
+    for path, *place in also:
+        found = _read_also(image, boxes[0], across.mean(axis=0), down.mean(axis=1), path, place, column_gap, pairs)
+        # Which of the two kinds is the mark may come out the other way round in part of an array.
+        if combine.agreement(z, -found[0]) >= combine.SAME_BITS:
+            found = -found[0], found[1]
+        same = combine.agreement(z, found[0])
+        photos.append({"image": str(path), "cells_seen": int(np.isfinite(found[0]).sum()),
+                       "agreement": round(same, 3), "used": same >= combine.SAME_BITS})
+        if photos[-1]["used"]:
+            reads.append(found)
+    z, oddness, differ = combine.surest(reads)
     x, y = min(b[0] for b in boxes), min(b[1] for b in boxes)
     bw, bh = max(b[0] + b[2] for b in boxes) - x, max(b[1] + b[3] for b in boxes) - y
     bits = (z > 0) ^ invert
-    doubt = (np.abs(z) < UNSURE) | (oddness > ODD)
+    doubt = (np.abs(z) < UNSURE) | (oddness > ODD) | differ
     unsure = np.argwhere(doubt)
 
-    note = ["die2rom ROM contents, read from a photo. Not verified against the chip.",
+    # Search the misread bits that a known dump gives away.
+    read, flips = bits, None
+    if dump:
+        flips = repair_bits(bits, np.maximum(UNSURE / (np.abs(z) + 1e-9), oddness / ODD), layout, dump)
+        if flips:
+            bits = bits.copy()
+            bits[tuple(np.transpose(flips))] ^= True
+    verified = "Not verified against the chip." if flips is None else (
+        f"Its checksums match a known dump, after {len(flips)} changed bits.")
+
+    note = [f"die2rom ROM contents, read from a photo. {verified}",
             f"{rows} x {cols} cells, {len(unsure)} uncertain (see rom.json).",
             f"A visible mark reads as {0 if invert else 1}."]
     if layout in CHIP_LAYOUTS:
         reorder, width = CHIP_LAYOUTS[layout]
-        data = reorder(bits)
+        data = _to_file(bits, layout)
         note.append(f"Address = program order ({layout}).")
-        words = [int(v) for v in data]
-        # Words wider than a byte take two or four, high byte first, as in MAME's files.
-        data = data if width == 8 else data.astype(">u2" if width <= 16 else ">u4")
+        words = [int(v) for v in reorder(bits)]
     elif layout == "solve":
         found = solve_layout(bits, constraints)
-        data = found[0]["words"].astype(np.uint8)
+        data = found[0]["words"].astype(np.uint8).tobytes()
         note.append(f"Address order matched to known words: {found[0]['layout']} "
                     "(zorrom's names); check the other candidates in rom.json.")
         words, width = [int(v) for v in data], WORD_BITS
     else:
-        data = np.packbits(bits, axis=1)
+        data = _to_file(bits, layout)
         note.append("Address = physical row, top first; leftmost column is the top bit.")
         words, width = [int("".join("01"[int(b)] for b in row), 2) for row in bits], cols
 
@@ -1291,7 +1599,7 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "rom_bits.txt").write_text(
         "\n".join("".join("01"[int(b)] for b in row) for row in bits) + "\n")
-    (out_dir / "rom.bin").write_bytes(data.tobytes())
+    (out_dir / "rom.bin").write_bytes(data)
     (out_dir / "rom.v").write_text(verilog(words, width, note))
     cv2.imwrite(str(out_dir / "rom_overlay.png"), _overlay(
         image[y:y + bh, x:x + bw], z, doubt, across - x, down - y))
@@ -1307,12 +1615,27 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
         "blank_columns": int(blank.sum()),
         "blank_edge": bool(blank[::bank_cols].any() or blank[bank_cols - 1::bank_cols].any()),
         "uncertain_count": len(unsure),
-        "uncertain": [{"row": int(r), "col": int(c), "read": int(bits[r, c]),
+        "uncertain": [{"row": int(r), "col": int(c), "read": int(read[r, c]),
                        "confidence": round(abs(float(z[r, c])), 2),
                        "oddness": round(float(oddness[r, c]), 1)} for r, c in unsure],
         "column_x": [round(float(v), 1) for v in across.mean(axis=0)],
         "row_y": [round(float(v), 1) for v in down.mean(axis=1)],
     }
+    if corners:
+        # Positions are then in px of the straightened array.
+        report["corners_xy"] = np.array(corners).reshape(4, 2).tolist()
+    elif len(boxes) == 1 and not pairs:
+        report["tilt"] = _tilt(image[y:y + bh, x:x + bw], rows, cols)
+    if also:
+        report["also"] = photos
+        report["photos_disagree"] = int(differ.sum())
+    if layout in CODE_LAYOUTS:
+        report["code_check"] = _check_code(bits)
+    if dump:
+        report["matches_dump"] = flips is not None
+        report["repaired"] = [{"row": r, "col": c, "read": int(read[r, c]), "now": int(bits[r, c])}
+                              for r, c in flips or []]
+        report["sha1"] = hashlib.sha1(data).hexdigest()
     if layout == "solve":
         report.update({
             "solved_layout": found[0]["layout"],
@@ -1332,6 +1655,13 @@ def main():
     p.add_argument("--box", type=int, nargs=4, metavar=("X", "Y", "W", "H"), action="append",
                    help="the array in source px, cut to within a cell (default: whole image); give one "
                         "--box per bank if the array is split, and the banks are joined as they lie")
+    p.add_argument("--corners", type=int, nargs=8, metavar=("X1", "Y1", "X2", "Y2", "X3", "Y3", "X4", "Y4"),
+                   help="instead of --box, for a tilted photo: the four corners of the array, "
+                        "clockwise from the top left")
+    p.add_argument("--also", nargs="+", action="append", default=[], metavar=("PHOTO", "PLACE"),
+                   help="another photo of the same ROM, however tilted, whole or in part; each cell is "
+                        "taken from the photo that shows it best. If it does not line up by itself, "
+                        "give its box (X Y W H) or corners after it")
     p.add_argument("--column-gap", type=int, nargs=2, metavar=("EVERY", "FIRST"),
                    help="where ground lines sit, if known: an extra gap every EVERY columns, the "
                         "first after FIRST (16 8 on the TMS1000; default: found from the photo)")
@@ -1340,7 +1670,8 @@ def main():
     p.add_argument("--layout", choices=["raw", *CHIP_LAYOUTS, "solve"], default="raw",
                    help="raw: one word per physical row; tms1000 (also TMS1100), tms1000c, "
                         "tms1400 (also TMS1470, TMS1670), tms1700, tms0980 (also TMS1980, "
-                        "TMS0270; 9 bit), myk82 (with --pairs): address order; "
+                        "TMS0270; 9 bit), myk82 (with --pairs), ucom4, d8041, dmg, msp430, "
+                        "mk51, hp35, z8611: address order; "
                         "solve: find the byte order from --known")
     p.add_argument("--pairs", action="store_true",
                    help="each contact serves the bit above it and the bit below it (MYK-82); "
@@ -1348,6 +1679,9 @@ def main():
     p.add_argument("--known", metavar="WORDS",
                    help="known bytes for --layout solve, comma separated: VALUE, ADDR:VALUE or "
                         "ADDR:VALUE:MASK (e.g. 0x31,0x10:0x80:0x80)")
+    p.add_argument("--dump", nargs=2, metavar=("CRC", "SHA1"),
+                   help="checksums of a known dump, as MAME lists them: search for the few misread "
+                        "bits that make rom.bin match")
     p.add_argument("--ledger", type=Path, metavar="FILE",
                    help="list of photos already processed (CSV): stop if this one is in it, else add it")
     p.add_argument("--again", action="store_true", help="read the photo even if --ledger lists it")
@@ -1358,7 +1692,9 @@ def main():
         if past and not args.again:
             p.error(f"already processed ({ledger.describe(past)}); --again reads it anyway")
         _, _, report = read_rom(args.image, args.out, args.rows, args.cols, args.box,
-                                args.invert, args.layout, args.column_gap, args.known, args.pairs)
+                                args.invert, args.layout, args.column_gap, args.known, args.pairs,
+                                args.dump, args.corners,
+                                [(path, *map(int, place)) for path, *place in args.also])
     except ValueError as error:
         p.error(str(error))
     if args.ledger:
@@ -1367,6 +1703,10 @@ def main():
     total = report["rows"] * report["cols"]
     print(f"read {total} bits, {report['uncertain_count']} uncertain; "
           f"check {args.out / 'rom_overlay.png'}")
+    for photo in report.get("also", []):
+        print(f"{photo['image']}: {photo['cells_seen']} cells seen, {photo['agreement']:.1%} agree")
+        if not photo["used"]:
+            print("warning: that is too little for a photo of the same ROM, so it was not used")
     if report["marks_missed"]:
         print(f"warning: the grid leaves out marks ({', '.join(report['marks_missed'])}); "
               "check --rows, --cols and --box")
@@ -1389,6 +1729,17 @@ def main():
         if report["exact_matches"] != 1:
             print("warning: the known bytes do not pick out one layout; rom.bin holds the best "
                   "guess, and more --known bytes would settle it")
+    if report.get("tilt", 0) >= TILTED:
+        print(f"warning: the photo seems tilted by {report['tilt']} cells across the array; "
+              "give its --corners instead of --box")
+    for name, code in report.get("code_check", {}).items():
+        if code["load_page"]:
+            print(f"code check, {name}: {code['then_branch']:.0%} of {code['load_page']} load page "
+                  "instructions are followed by a branch")
+    if args.dump:
+        print(f"rom.bin matches the known dump; {len(report['repaired'])} bits changed, see rom.json"
+              if report["matches_dump"] else
+              "warning: rom.bin does not match the known dump, and no small set of changes makes it match")
     if report["uncertain_count"] > 0.05 * total:
         print("warning: many uncertain bits; the grid or the photo is probably not good enough")
 

@@ -64,7 +64,8 @@ python -m die2rom.rom die.jpg --box 3118 3221 2652 1554 --rows 64 --cols 128 --l
 ```
 
 You supply the box around the array, cut to within about a cell, and the number of rows and columns
-of bits. Ground lines between the bits are not counted. The reader places the grid, sorts the cells
+of bits. For a tilted or skewed photo give its four corners instead, clockwise from the top left:
+`--corners X1 Y1 X2 Y2 X3 Y3 X4 Y4`. The tool warns if a photo seems tilted. Ground lines between the bits are not counted. The reader places the grid, sorts the cells
 into marked and blank without any examples, and lists the cells it is unsure of. Lines may sit in
 pairs or have wide gaps between groups, and alternate rows or columns may look different.
 Where the first read is not clear, it is repeated with local contrast (each pixel against its
@@ -78,6 +79,44 @@ cell gets one small vote and spots that look like neither kind get none. A blank
 four sides becomes a mark, always listed as uncertain. On 22 photos with known contents this cut the wrong bits
 from 248 to 180, 74 turned rightly and 6 wrongly, and made no photo worse. The thresholds were chosen on
 these photos, so expect less on a new one. Marks fully under dirt stay hidden.
+
+A cell read as blank whose middle looks like a mark is listed as uncertain, even where its edges look like
+neither. On 24 photos with known contents 131 wrong bits were not listed; this lists 75 of them, 64 on one
+photo, and adds 366 right ones to a list of 1954. The rule was chosen on these photos.
+
+Several photos of one die, or of two chips with the same ROM, read better together:
+
+```bash
+python -m die2rom.rom first.jpg --box X Y W H --rows R --cols C --also second.jpg --also third.jpg
+```
+
+The others may be turned, tilted, or show only a part. They are lined up with the first by themselves. If that
+fails, as with chips etched differently, give the array's box or corners after the file name. Each cell is taken from
+the photo that shows it best, and cells on which photos disagree are listed as uncertain. A photo that agrees with
+the first on less than 90% of marks or blanks is not used. If no photo shows the whole array, stitch them
+first with `python -m die2rom.combine a.jpg b.jpg c.jpg --out whole.png`, then read `whole.png` with `--also` for
+each part.
+
+| Photos | Wrong bits, one photo | Together |
+|---|---|---|
+| Fabulous Fred, two chips etched differently | 30 and 80 | 1 |
+| MYK-82 program, two exposures | 44 (first one) | 31 |
+| EVA-11, 4 simulated tilted shots | 17 (first one) | 3 |
+| Battleship, the same | 17, 12, 10, 18 | 3 |
+| Entex Baseball 1, the same | 35, 25, 78, 22 | 15 |
+| EVA-11, 4 simulated parts, stitched | 24, 9, 6, 14, 9 (stitched, then each part) | 10 |
+| Battleship, the same | | 7 |
+| Entex Baseball 1, the same | 46, 28, 5, 96, 8 | 78 |
+
+The simulated shots are real photos turned by up to 4°, blurred, and given noise and dust of their own. The
+last row shows the limit: at about 9 px per cell a bad shot can be sure of wrong bits. Copies of one photo
+add nothing.
+
+If someone has published the checksums of a dump, `--dump CRC SHA1` (as [MAME](https://www.mamedev.org/) lists
+them) tells whether `rom.bin` matches. If not, it looks for the misread bits: up to 6 among the 200 most doubtful
+cells, 3 there and any 2 others, or 6 among the 120 most doubtful and any one other. The changed bits are listed as
+`repaired` in `rom.json`; the SHA-1 leaves no doubt about them, but they come from the dump, not from the photo.
+The search takes seconds, or a minute or more where it fails. On 7 TI chips with 1 to 7 wrong bits it found all of them.
 
 - `rom.v`: synchronous Verilog ROM; `rom.bin`: the same contents as bytes
 - `rom_bits.txt`: the bits as they lie on the die, 1 for a mark
@@ -95,13 +134,23 @@ these photos, so expect less on a new one. Marks fully under dirt stay hidden.
 | `tms1700` | TMS1700 | 32 × 128 | 8 bits |
 | `tms0980` | TMS0980, TMS1980, TMS0270 | 128 × 144 | 9 bits |
 | `myk82` | Mykotronx MYK-82 (Fortezza), needs `--pairs` | 256 × 544 | 32 bits |
+| `ucom4` | NEC uCOM-4 (D557L, D650C) | 128 × 128 | 8 bits |
+| `d8041` | NEC D8041A | 64 × 128 | 8 bits |
+| `dmg` | Game Boy DMG-CPU boot ROM | 16 × 128 | 8 bits |
+| `msp430` | TI MSP430F149 boot loader | 64 × 128 | 8 bits |
+| `mk51` | Elektronika MK51, Casio FX-2500 | 64 × 352 | 22 bits |
+| `hp35` | HP-35 ROM 1818-0006 | 32 × 80 | 10 bits |
+| `z8611` | Zilog Z8611, without its test ROM | 130 × 256 | 8 bits |
 
 The TMS1000 order is Sean Riddle's published bit map. The others were worked out from ROMs that match
 [MAME](https://www.mamedev.org/)'s checksums. The MYK-82 order is
-[Travis Goodspeed's](https://github.com/travisgoodspeed/myk82rom). In `rom.bin` a 9 bit word takes two
-bytes and a 32 bit word four, high byte first. `--invert` reads a mark as 0. `--column-gap EVERY FIRST`
+[Travis Goodspeed's](https://github.com/travisgoodspeed/myk82rom). The MSP430 and Z8611 orders are the ones in his
+[MaskRomTool](https://github.com/travisgoodspeed/maskromtool), the MK51's is
+[Tomek Malesinski's](https://github.com/tmalesinski/mk51fx2500re) and the HP-35's is
+[Peter Monta's](http://www.pmonta.com/calculators/hp-35/reorder.c). In `rom.bin` a 9 or 10 bit word takes two
+bytes and a 22 or 32 bit word four, high byte first. `--invert` reads a mark as 0. `--column-gap EVERY FIRST`
 says where ground lines sit, if you know (`16 8` on the TMS1000; `--layout tms1000` and `tms1000c` set it by themselves where
-many columns are blank).
+many columns are blank, and `dmg` tries `8 8` where the first grid leaves out marks).
 
 On some chips every contact serves two bits, one above it and one below. Add `--pairs` for those:
 
@@ -161,6 +210,21 @@ read from photos too:
 
 Two bits of the MYK-82 dump are taken as errors in the dump, because both photos show the opposite.
 
+Chips from other makers, read with their own `--layout`, against a MAME dump or, for the MSP430, a dump read
+from the same photo:
+
+| Chip | Photo | Wrong bits | Of these, listed as uncertain |
+|---|---|---|---|
+| Game Boy boot ROM | [Travis Goodspeed](https://github.com/travisgoodspeed/gbrom-tutorial), with `--corners` | 0 of 2048 | |
+| MSP430F149 boot loader | [Travis Goodspeed](https://github.com/travisgoodspeed/msp430f149rom) | 1 of 8192 | 1 |
+| NEC D557L, Fabulous Fred | [Sean Riddle](https://www.seanriddle.com/ffredrom2s.jpg) | 30 of 16,384 | 20 |
+| NEC D650C, Computer Gin | [Sean Riddle](https://www.seanriddle.com/mattelgintopmetalremovedroms.jpg) | 87 of 16,384 | 81 |
+
+Nearly all the wrong uCOM-4 bits are marks read as blank.
+
+The `d8041`, `mk51`, `hp35` and `z8611` orders were checked on reads made with other scripts, not with this reader.
+No dump of a Z8611 was at hand; its order is supported by a sine table and by code without illegal instructions.
+
 Uneven arrays, with the reader before and after it learned about them. The settings were chosen on these
 three photos, so expect less on a new chip:
 
@@ -195,11 +259,11 @@ The tool now warns about both. A useful check on a TMS1000 or TMS1100 ROM is its
 instruction (`0x10` to `0x1F`) is nearly always followed, in program counter order, by a branch or
 call (`0x80` and up). That held for 100% of them on the M32018 and 34% on the corroded MP3438A. The
 confirmed ROMs gave 57% to 100%. Data tables lower the figure, and it cannot show whole pages in the
-wrong order. XL 25, a TMS1000C, gave 60% in the TMS1000 order and 82% in its own. On the 9 bit
+wrong order. XL 25, a TMS1000C, gave 60% in the TMS1000 order and 82% in its own. With
+`--layout tms1000`, `tms1000c` or `tms1400` the tool prints this figure for each of them that fits the array. On the 9 bit
 chips, look for `0x080` to `0x08F` followed by `0x100` and up.
 
-Limits: apart from TI chips, only one NEC uCOM-4, the MYK-82 and the CIC 3195A have been read. The bit
-orders of the uCOM-4 and the 3195A are not known here.
+Limits: most reads so far are of TI chips. The bit order of the CIC 3195A is not known here.
 The orders of the TMS1500, TP0320 and TP0456 are not known either, so only their raw bits can be read.
 Rows that are nearly all full and all empty in turn look like wiring and can be misread.
 The uncertain list misses more errors when a photo is badly damaged or the grid is wrong. A photo
