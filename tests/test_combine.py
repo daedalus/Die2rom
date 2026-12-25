@@ -2,7 +2,7 @@ import cv2
 import numpy as np
 import pytest
 
-from die2rom.combine import SAME_BITS, agreement, align, in_view, slide, stitch, surest
+from die2rom.combine import OVERLAP, SAME_BITS, agreement, align, in_view, overlap_match, slide, stitch, surest
 from die2rom.rom import read_rom
 from tests.test_rom import _bits, _photo
 
@@ -56,6 +56,40 @@ def test_other_dies_do_not_line_up():
     photo, other = _die(3)[1], _die(4)[1]
     assert align(photo, other) is None
     assert align(photo, np.full_like(photo, 90)) is None
+
+
+def test_overlap_tells_a_slip_by_one_cell():
+    # Falsification: cells repeat, so a slip of one cell looks right to the eye.
+    _, photo, _ = _die(18)
+    shot, matrix = _shot(photo, 2, seed=19)
+    assert overlap_match(photo, shot, matrix) >= OVERLAP
+    for right, down in ((10, 0), (0, 14), (160, 0)):
+        slip = matrix @ np.array([[1, 0, right], [0, 1, down], [0, 0, 1.0]])
+        assert overlap_match(photo, shot, slip) < OVERLAP
+
+
+def test_overlap_of_nothing_does_not_match():
+    # Adversarial: photos side by side, a collapsed matrix, and a flat photo.
+    photo = _die(20)[1]
+    h, w = photo.shape[:2]
+    apart = np.array([[1, 0, 2.0 * w], [0, 1, 0], [0, 0, 1]])
+    collapsed = np.array([[1, 0, 0], [0, 1e-9, h / 2], [0, 0, 1.0]])
+    for matrix in (apart, collapsed):
+        assert overlap_match(photo, photo, matrix) < OVERLAP
+    assert overlap_match(photo, np.full_like(photo, 90), np.eye(3)) < OVERLAP
+
+
+def test_regression_false_match_misplaced_a_tile(monkeypatch):
+    # Battleship: two tiles that do not touch had enough chance matches to be joined 67 cells off.
+    _, photo, _ = _die(21)
+    w = photo.shape[1]
+    left, right = photo[:, :w * 4 // 10], photo[:, w * 6 // 10:]
+    wrong = np.array([[1, 0, -30.0], [0, 1, 0], [0, 0, 1]])
+    monkeypatch.setattr("die2rom.combine.cv2.findHomography",
+                        lambda a, *_, **__: (wrong, np.ones(len(a), np.uint8)))
+    monkeypatch.setattr("die2rom.combine.DISTINCT", 1.0)
+    whole, out = stitch([left, right])
+    assert out == [1] and whole.shape == left.shape
 
 
 def test_dust_in_one_photo_shows_in_another(tmp_path):
@@ -185,5 +219,14 @@ def test_bad_places_fail(tmp_path):
     cv2.imwrite(str(tmp_path / "die.png"), np.zeros((100, 100, 3), np.uint8))
     with pytest.raises(ValueError, match="--also takes"):
         read_rom(tmp_path / "die.png", tmp_path, 8, 8, also=[("x.png", 1, 2)])
-    with pytest.raises(ValueError, match="several boxes"):
+    with pytest.raises(ValueError, match="several banks"):
         read_rom(tmp_path / "die.png", tmp_path, 8, 8, box=[(0, 0, 40, 90), (50, 0, 40, 90)], also=[("x.png",)])
+
+
+def test_regression_unfilled_mosaic_dropped_a_tile():
+    # A mosaic is black where no photo has been yet; that must not count against the next tile.
+    _, photo, _ = _die(22)
+    whole, seen = photo.copy(), np.ones(photo.shape[:2], bool)
+    seen[:, photo.shape[1] // 3:] = False
+    whole[~seen] = 0
+    assert overlap_match(whole, photo, np.eye(3)) < OVERLAP <= overlap_match(whole, photo, np.eye(3), seen)

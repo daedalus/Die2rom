@@ -1249,7 +1249,7 @@ def bank_grid(boxes):
     for i, (x, y, w, h) in enumerate(boxes):
         for x2, y2, w2, h2 in boxes[:i]:
             if x < x2 + w2 and x2 < x + w and y < y2 + h2 and y2 < y + h:
-                raise ValueError("the --box banks overlap")
+                raise ValueError("the banks overlap")
 
     # A bank belongs to the row whose first bank spans its middle.
     lines = []
@@ -1262,10 +1262,10 @@ def bank_grid(boxes):
             line.append(box)
     lines = [sorted(line) for line in lines]
     if len({len(line) for line in lines}) > 1:
-        raise ValueError("every row of --box banks needs the same number of banks")
+        raise ValueError("every row of banks needs the same number of banks")
     for line in lines[1:]:
         if any(not top[0] <= box[0] + box[2] / 2 < top[0] + top[2] for top, box in zip(lines[0], line)):
-            raise ValueError("the --box banks do not line up in rows and columns")
+            raise ValueError("the banks do not line up in rows and columns")
     return lines
 
 
@@ -1432,6 +1432,28 @@ def flatten(image, corners):
     return cv2.warpPerspective(image, matrix, (w, h), borderMode=cv2.BORDER_REPLICATE)
 
 
+def flatten_banks(image, corners):
+    """Straighten banks that each have their own corners and set them side by side.
+
+    Returns (image, boxes of the banks in it), laid out as the banks lie on the die.
+    """
+    quads = np.array(corners, np.float32).reshape(-1, 4, 2)
+    flat = [flatten(image, quad) for quad in quads]
+    # Turn the centers the way the first bank is read, so that its rows run across.
+    across = quads[0, 1] - quads[0, 0]
+    x, y = across / np.hypot(*across)
+    centers = quads.mean(axis=1) @ np.array([[x, -y], [y, x]])
+    lying = [(round(float(cx - bank.shape[1] / 2)), round(float(cy - bank.shape[0] / 2)), *bank.shape[1::-1])
+             for (cx, cy), bank in zip(centers, flat)]
+    bank_grid(lying)
+    left, top = min(b[0] for b in lying), min(b[1] for b in lying)
+    boxes = [(bx - left, by - top, w, h) for bx, by, w, h in lying]
+    canvas = np.zeros((max(b[1] + b[3] for b in boxes), max(b[0] + b[2] for b in boxes), 3), np.uint8)
+    for (bx, by, w, h), bank in zip(boxes, flat):
+        canvas[by:by + h, bx:bx + w] = bank
+    return canvas, boxes
+
+
 def _read_also(image, box, xs, ys, path, place, column_gap, pairs):
     """Read another photo of the array: (confidence, oddness), NaN for cells it does not show.
 
@@ -1512,8 +1534,17 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
         raise ValueError("give either --corners or --box")
     if any(len(place) not in (0, 4, 8) for _, *place in also):
         raise ValueError("--also takes a photo and nothing, its box (4 numbers) or its corners (8)")
-    if also and np.ndim(box) == 2 and len(box) > 1:
-        raise ValueError("--also does not work with several boxes")
+    # One set of corners is a list of 8 numbers, several are a list of such lists.
+    many = corners is not None and len(np.ravel(corners)) > 8
+    if also and (many or np.ndim(box) == 2 and len(box) > 1):
+        raise ValueError("--also does not work with several banks")
+    image = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
+    if image is None:
+        raise ValueError(f"cannot read image: {image_path}")
+    if many:
+        image, box = flatten_banks(image, corners)
+    elif corners:
+        image = flatten(image, corners)
     # One box or several; each holds rows x cols bits.
     boxes = [box] if box is not None and np.ndim(box) == 1 else box
     grid = bank_grid(boxes) if boxes else [[None]]
@@ -1525,11 +1556,6 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
         raise ValueError(f"the {layout} layout needs --pairs")
     if pairs and column_gap:
         raise ValueError("--column-gap does not apply to --pairs, which finds gaps itself")
-    image = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
-    if image is None:
-        raise ValueError(f"cannot read image: {image_path}")
-    if corners:
-        image = flatten(image, corners)
     h, w = image.shape[:2]
     boxes = [bank for line in grid for bank in line] if boxes else [(0, 0, w, h)]
     for x, y, bw, bh in boxes:
@@ -1623,7 +1649,7 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
     }
     if corners:
         # Positions are then in px of the straightened array.
-        report["corners_xy"] = np.array(corners).reshape(4, 2).tolist()
+        report["corners_xy"] = np.array(corners).reshape((-1, 4, 2) if many else (4, 2)).tolist()
     elif len(boxes) == 1 and not pairs:
         report["tilt"] = _tilt(image[y:y + bh, x:x + bw], rows, cols)
     if also:
@@ -1655,9 +1681,10 @@ def main():
     p.add_argument("--box", type=int, nargs=4, metavar=("X", "Y", "W", "H"), action="append",
                    help="the array in source px, cut to within a cell (default: whole image); give one "
                         "--box per bank if the array is split, and the banks are joined as they lie")
-    p.add_argument("--corners", type=int, nargs=8, metavar=("X1", "Y1", "X2", "Y2", "X3", "Y3", "X4", "Y4"),
+    p.add_argument("--corners", type=int, nargs=8, action="append",
+                   metavar=("X1", "Y1", "X2", "Y2", "X3", "Y3", "X4", "Y4"),
                    help="instead of --box, for a tilted photo: the four corners of the array, "
-                        "clockwise from the top left")
+                        "clockwise from the top left as it is read; give one --corners per bank if it is split")
     p.add_argument("--also", nargs="+", action="append", default=[], metavar=("PHOTO", "PLACE"),
                    help="another photo of the same ROM, however tilted, whole or in part; each cell is "
                         "taken from the photo that shows it best. If it does not line up by itself, "

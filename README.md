@@ -65,7 +65,8 @@ python -m die2rom.rom die.jpg --box 3118 3221 2652 1554 --rows 64 --cols 128 --l
 
 You supply the box around the array, cut to within about a cell, and the number of rows and columns
 of bits. For a tilted or skewed photo give its four corners instead, clockwise from the top left:
-`--corners X1 Y1 X2 Y2 X3 Y3 X4 Y4`. The tool warns if a photo seems tilted. Ground lines between the bits are not counted. The reader places the grid, sorts the cells
+`--corners X1 Y1 X2 Y2 X3 Y3 X4 Y4`. If the array is split into banks, give one `--corners` per bank, with
+`--rows` and `--cols` of one bank. The tool warns if a photo seems tilted. Ground lines between the bits are not counted. The reader places the grid, sorts the cells
 into marked and blank without any examples, and lists the cells it is unsure of. Lines may sit in
 pairs or have wide gaps between groups, and alternate rows or columns may look different.
 Where the first read is not clear, it is repeated with local contrast (each pixel against its
@@ -96,6 +97,11 @@ the photo that shows it best, and cells on which photos disagree are listed as u
 the first on less than 90% of marks or blanks is not used. If no photo shows the whole array, stitch them
 first with `python -m die2rom.combine a.jpg b.jpg c.jpg --out whole.png`, then read `whole.png` with `--also` for
 each part.
+
+Cells repeat, so photos can seem to fit in the wrong place. A fit is only used if the photos look alike where they
+overlap and no small shift looks better. It cannot catch a slip by one cell where a cell is under about 3 px once the
+photo is reduced to 1600 px. In a test cut from two real photos every tile was placed at 20% overlap or more; at 10%
+some were left out. Overlap photos by 30%.
 
 | Photos | Wrong bits, one photo | Together |
 |---|---|---|

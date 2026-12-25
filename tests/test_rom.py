@@ -1084,3 +1084,48 @@ def test_known_gap_is_tried_when_marks_are_left_out(tmp_path, monkeypatch, bette
     got, _, report = read_rom(tmp_path / "die.png", tmp_path, 16, 128, layout="dmg")
     assert gaps == [None, (8, 8)] and (got == bits).all()
     assert report["column_gap"] == ([8, 8] if better else None)
+
+
+def _two_banks(degrees, seed=30, apart=260):
+    """Two banks far apart in one tilted photo: (bits, photo, corners of each)."""
+    bits = _bits(16, 64, seed=seed)
+    parts = [_photo(bits[:, :32], seed=1), _photo(bits[:, 32:], seed=2)]
+    h, w = parts[0].shape[:2]
+    pad = 90
+    photo = np.full((h + 2 * pad, 2 * w + apart + 2 * pad, 3), (60, 120, 150), np.uint8)
+    corners = []
+    for i, part in enumerate(parts):
+        x = pad + i * (w + apart)
+        photo[pad:pad + h, x:x + w] = part
+        corners.append([(x, pad), (x + w, pad), (x + w, pad + h), (x, pad + h)])
+    size = np.array(photo.shape[1::-1])
+    turn = cv2.getRotationMatrix2D(tuple(size / 2.0), degrees, 1)
+    if degrees == 90:
+        turn[:, 2] += (size[::-1] - size) / 2
+        size = size[::-1]
+    photo = cv2.warpAffine(photo, turn, tuple(int(v) for v in size), borderMode=cv2.BORDER_REPLICATE)
+    return bits, photo, cv2.transform(np.array(corners, float), turn).round().astype(int).reshape(2, 8).tolist()
+
+
+@pytest.mark.parametrize("degrees", [0, 3, 90])
+def test_corners_for_each_bank(tmp_path, degrees):
+    # Wersi Z8611: the decoder between the halves is wider than any gap the grid search tries.
+    bits, photo, corners = _two_banks(degrees)
+    cv2.imwrite(str(tmp_path / "die.png"), photo)
+    # Banks are joined as they lie, whatever the order they are given in.
+    got, _, report = read_rom(tmp_path / "die.png", tmp_path / "out", 16, 32, corners=corners[::-1])
+    assert (got == bits).all()
+    assert report["banks"] == [1, 2] and report["cols"] == 64
+    assert np.array(report["corners_xy"]).shape == (2, 4, 2)
+
+
+def test_bad_bank_corners_fail(tmp_path):
+    # Falsification: the same bank twice is not two banks; adversarial: one of them is crossed.
+    _, photo, (first, second) = _two_banks(0)
+    cv2.imwrite(str(tmp_path / "die.png"), photo)
+    with pytest.raises(ValueError, match="overlap"):
+        read_rom(tmp_path / "die.png", tmp_path, 16, 32, corners=[first, first])
+    with pytest.raises(ValueError, match="clockwise"):
+        read_rom(tmp_path / "die.png", tmp_path, 16, 32, corners=[first, second[2:4] + second[:2] + second[4:]])
+    with pytest.raises(ValueError, match="several banks"):
+        read_rom(tmp_path / "die.png", tmp_path, 16, 32, corners=[first, second], also=[("x.png",)])
