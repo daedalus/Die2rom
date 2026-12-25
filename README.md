@@ -73,7 +73,8 @@ Where the first read is not clear, it is repeated with local contrast (each pixe
 surroundings), which helps when marks fade across the photo. It cannot show bits hidden by dirt or metal.
 Arrays of 8192 cells or more are then sorted a second time, taught by the cells of the first pass. On 34
 photos with known contents this cut the wrong bits from 196 to 135, and those not marked as uncertain from
-33 to 13. A few photos got up to 4 bits worse.
+33 to 13. A few photos got up to 4 bits worse. Arrays of 512 to 8191 cells get a simpler second pass. On pieces of
+2048 cells from six photos it cut the wrong bits from 35 to 23, and those not listed from 14 to 7.
 
 Dirt often darkens the middle of a mark, which then looks like a blank. In a last step every spot of a
 cell gets one small vote and spots that look like neither kind get none. A blank with the outline of a mark on all
@@ -124,6 +125,18 @@ cells, 3 there and any 2 others, or 6 among the 120 most doubtful and any one ot
 `repaired` in `rom.json`; the SHA-1 leaves no doubt about them, but they come from the dump, not from the photo.
 The search takes seconds, or a minute or more where it fails. On 7 TI chips with 1 to 7 wrong bits it found all of them.
 
+If the words have a parity bit, `--parity odd 9 rows` corrects misread bits without a dump: here 9 bits per word, with
+all first bits in the top ninth of the rows (`cols`: of the columns). How often parity fails for cells that look alike
+to the reader tells how far to trust them, and in a word that fails the likeliest bit is changed. The uncertain list
+then holds the cells that parity leaves open. Two errors in one word go unseen.
+It refuses to run if fewer than 60% of the words pass, as chance alone gives half. On a dirty photo of an IBM ROM
+([Ken Shirriff](https://www.righto.com/2021/03/two-dies-in-one-package-teardown-of.html), 18,432 bits) the differences
+from the final version fell from 307 to 123, 117 of them listed as uncertain. That version was itself settled with
+parity and may hold about 45 wrong bits.
+
+The contents alone do not give the address order. Repeated word sequences were tried as a guide: in all 9 pieces tested,
+from 7 chips, some wrong order had more repeats than the right one. Trace the decoders first.
+
 - `rom.v`: synchronous Verilog ROM; `rom.bin`: the same contents as bytes
 - `rom_bits.txt`: the bits as they lie on the die, 1 for a mark
 - `rom_overlay.png`: what was read; cyan is a mark, black a blank, magenta uncertain. **Always check it.**
@@ -168,6 +181,17 @@ python -m die2rom.rom rom20x7.tif --box 270 400 6590 2360 --rows 256 --cols 544 
 columns itself and follows small steps where a photo was stitched. `--cols` includes guard columns that
 hold contacts; the MYK-82 has one on either side of every 32 columns, and its layout drops them. In
 `rom.json` the positions are then averages per row and column.
+
+On others a contact serves the bit to its left and the bit to its right, and is left out where both are blank.
+Add `--sides` for those:
+
+```bash
+python -m die2rom.rom microcode_crop_01.jpg --box 68 40 6659 6440 --rows 116 --cols 128 --sides --out runs/v20
+```
+
+`--cols` counts bits, two per contact. The contacts are read first, then the two sides of each. The read is refused
+if many contacts serve neither side, or if one side is always or never marked, as then the grid is off. In drawn
+test arrays that happened from 40% marks on.
 
 Many ROMs are split into banks with decoders or drivers between them. Give one `--box` per bank, in any
 order; `--rows` and `--cols` then count the bits of one bank, which must be the same for all:
@@ -215,6 +239,14 @@ read from photos too:
 | Nintendo CIC 3195A, 64 × 96 | [neviksti](https://www.neviksti.com/CIC/3195A/), 30 tiles, stitched first | 44 of 6144 |
 
 Two bits of the MYK-82 dump are taken as errors in the dump, because both photos show the opposite.
+
+Contacts that serve both sides (`--sides`), against a listing made from the same photo by its owner:
+
+| Chip | Photo | Wrong bits |
+|---|---|---|
+| NEC V20 microcode, two halves | [MartyPC blog, photo by InfoSecDJ](https://martypc.blogspot.com/2026/09/decoding-nec-v20-microcode.html) | 3 of 29,696, all 3 listed as uncertain |
+
+The method was built on this photo, so expect less elsewhere.
 
 Chips from other makers, read with their own `--layout`, against a MAME dump or, for the MSP430, a dump read
 from the same photo:
