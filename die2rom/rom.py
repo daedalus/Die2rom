@@ -86,6 +86,8 @@ _TMS_ROWS = [3, 4, 11, 12, 19, 20, 27, 28, 35, 36, 43, 44, 51, 52, 59, 60,
 _TMS1700_ENTRY = [(pc >> 3 & 1) * 32 + (pc >> 4 & 1) * 16 + (pc & 7) for pc in range(32)]
 # TMS0980 family: the row is the exclusive or of these, one per set counter bit.
 _TMS0980_ROW_BITS = (3, 4, 8, 16, 32, 64, 1)
+# uCOM-4: the page held by each of the 16 columns of a block.
+_UCOM4_PAGES = (14, 15, 13, 12, 10, 11, 9, 8, 6, 7, 5, 4, 2, 3, 1, 0)
 
 
 # Where the ground lines sit, as in --column-gap.
@@ -170,10 +172,79 @@ def myk82_words(bits):
     return sum(bits[row, col + 16 * b].astype(np.uint32) << b for b in range(32))
 
 
+def ucom4_bytes(bits):
+    """Reorder a NEC uCOM-4 (D557L, D650C) array (128 x 128) into bytes."""
+    _need("ucom4", bits.shape == (128, 128), "128 rows and 128 columns")
+    address = np.arange(2048)
+    page, pc = address >> 7, address & 127
+    # The address counts up from the bottom row; the high bit is leftmost.
+    col = np.argsort(_UCOM4_PAGES)[page]
+    return _gather(bits, 127 - pc, 7 * 16 + col, 8, -16).astype(np.uint8)
+
+
+def d8041_bytes(bits):
+    """Reorder a NEC D8041A array (64 x 128) into bytes."""
+    _need("d8041", bits.shape == (64, 128), "64 rows and 128 columns")
+    address = np.arange(1024)
+    page, row = address >> 6, address & 63
+    # Blocks 8-15 run left to right, then 7-0; the high bit is leftmost.
+    col = np.where(page < 8, 15 - page, page - 8)
+    return _gather(bits, row, 7 * 16 + col, 8, -16).astype(np.uint8)
+
+
+def dmg_bytes(bits):
+    """Reorder the Game Boy DMG-CPU boot ROM (16 x 128) into bytes."""
+    _need("dmg", bits.shape == (16, 128), "16 rows and 128 columns")
+    address = np.arange(256)
+    # The address runs down each column; the high bit is leftmost.
+    return _gather(bits, address & 15, 7 * 16 + (address >> 4), 8, -16).astype(np.uint8)
+
+
+def msp430_bytes(bits):
+    """Reorder the MSP430F149 boot loader (64 x 128) into bytes, low byte of a word first."""
+    _need("msp430", bits.shape == (64, 128), "64 rows and 128 columns")
+    address = np.arange(1024)
+    word = address >> 1
+    # Low bytes lie in the right half of each block; the high bit is leftmost.
+    col = 7 - (word >> 6) + np.where(address & 1, 0, 8)
+    return _gather(bits, word & 63, 7 * 16 + col, 8, -16).astype(np.uint8)
+
+
+def mk51_words(bits):
+    """Reorder an Elektronika MK51 or Casio FX-2500 array (64 x 352) into 22 bit words."""
+    _need("mk51", bits.shape == (64, 352), "64 rows and 352 columns")
+    address = np.arange(1024)
+    row, col = address & 63, address >> 6
+    return sum(bits[row, col + 16 * b].astype(np.uint32) << b for b in range(22))
+
+
+def hp35_words(bits):
+    """Reorder an HP-35 ROM (1818-0006 type, 32 x 80) into 10 bit words."""
+    _need("hp35", bits.shape == (32, 80), "32 rows and 80 columns")
+    address = np.arange(256)
+    return _gather(bits, address >> 3, address & 7, 10, 8)
+
+
+def z8611_bytes(bits):
+    """Reorder a Zilog Z8611 array (130 x 256) into bytes, without the maker's test ROM."""
+    _need("z8611", bits.shape == (130, 256), "130 rows and 256 columns")
+    # The top two rows are the 64 byte test ROM.
+    address = np.arange(4096) + 64
+    row, word = address >> 5, address & 31
+    # Every second pair of rows is swapped.
+    row = np.where(row & 2, row, row ^ 1)
+    # The five word bits select columns in reverse, and the upper four data bits are mirrored.
+    col = sum((word >> i & 1) << (4 - i) for i in range(5))
+    return sum(bits[row, 32 * b + (col ^ (30 if b < 4 else 1))].astype(np.uint8) << b for b in range(8))
+
+
 # Known chip orders: how to reorder the bits, and the word width.
 CHIP_LAYOUTS = {"tms1000": (tms1000_bytes, 8), "tms1000c": (tms1000c_bytes, 8),
                 "tms1400": (tms1400_bytes, 8), "tms1700": (tms1700_bytes, 8),
-                "tms0980": (tms0980_words, 9), "myk82": (myk82_words, 32)}
+                "tms0980": (tms0980_words, 9), "myk82": (myk82_words, 32),
+                "ucom4": (ucom4_bytes, 8), "d8041": (d8041_bytes, 8), "dmg": (dmg_bytes, 8),
+                "msp430": (msp430_bytes, 8), "mk51": (mk51_words, 22), "hp35": (hp35_words, 10),
+                "z8611": (z8611_bytes, 8)}
 PAIR_LAYOUTS = ("myk82",)  # chips whose contacts each serve two bits
 
 
@@ -1340,7 +1411,8 @@ def main():
     p.add_argument("--layout", choices=["raw", *CHIP_LAYOUTS, "solve"], default="raw",
                    help="raw: one word per physical row; tms1000 (also TMS1100), tms1000c, "
                         "tms1400 (also TMS1470, TMS1670), tms1700, tms0980 (also TMS1980, "
-                        "TMS0270; 9 bit), myk82 (with --pairs): address order; "
+                        "TMS0270; 9 bit), myk82 (with --pairs), ucom4, d8041, dmg, msp430, "
+                        "mk51, hp35, z8611: address order; "
                         "solve: find the byte order from --known")
     p.add_argument("--pairs", action="store_true",
                    help="each contact serves the bit above it and the bit below it (MYK-82); "

@@ -95,11 +95,21 @@ these photos, so expect less on a new one. Marks fully under dirt stay hidden.
 | `tms1700` | TMS1700 | 32 × 128 | 8 bits |
 | `tms0980` | TMS0980, TMS1980, TMS0270 | 128 × 144 | 9 bits |
 | `myk82` | Mykotronx MYK-82 (Fortezza), needs `--pairs` | 256 × 544 | 32 bits |
+| `ucom4` | NEC uCOM-4 (D557L, D650C) | 128 × 128 | 8 bits |
+| `d8041` | NEC D8041A | 64 × 128 | 8 bits |
+| `dmg` | Game Boy DMG-CPU boot ROM, needs `--column-gap 8 8` | 16 × 128 | 8 bits |
+| `msp430` | TI MSP430F149 boot loader | 64 × 128 | 8 bits |
+| `mk51` | Elektronika MK51, Casio FX-2500 | 64 × 352 | 22 bits |
+| `hp35` | HP-35 ROM 1818-0006 | 32 × 80 | 10 bits |
+| `z8611` | Zilog Z8611, without its test ROM | 130 × 256 | 8 bits |
 
 The TMS1000 order is Sean Riddle's published bit map. The others were worked out from ROMs that match
 [MAME](https://www.mamedev.org/)'s checksums. The MYK-82 order is
-[Travis Goodspeed's](https://github.com/travisgoodspeed/myk82rom). In `rom.bin` a 9 bit word takes two
-bytes and a 32 bit word four, high byte first. `--invert` reads a mark as 0. `--column-gap EVERY FIRST`
+[Travis Goodspeed's](https://github.com/travisgoodspeed/myk82rom). The MSP430 and Z8611 orders are the ones in his
+[MaskRomTool](https://github.com/travisgoodspeed/maskromtool), the MK51's is
+[Tomek Malesinski's](https://github.com/tmalesinski/mk51fx2500re) and the HP-35's is
+[Peter Monta's](http://www.pmonta.com/calculators/hp-35/reorder.c). In `rom.bin` a 9 or 10 bit word takes two
+bytes and a 22 or 32 bit word four, high byte first. `--invert` reads a mark as 0. `--column-gap EVERY FIRST`
 says where ground lines sit, if you know (`16 8` on the TMS1000; `--layout tms1000` and `tms1000c` set it by themselves where
 many columns are blank).
 
@@ -161,6 +171,21 @@ read from photos too:
 
 Two bits of the MYK-82 dump are taken as errors in the dump, because both photos show the opposite.
 
+Chips from other makers, read with their own `--layout`, against a MAME dump or, for the MSP430, a dump read
+from the same photo:
+
+| Chip | Photo | Wrong bits | Of these, listed as uncertain |
+|---|---|---|---|
+| Game Boy boot ROM | [Travis Goodspeed](https://github.com/travisgoodspeed/gbrom-tutorial), levelled first | 0 of 2048 | |
+| MSP430F149 boot loader | [Travis Goodspeed](https://github.com/travisgoodspeed/msp430f149rom) | 1 of 8192 | 1 |
+| NEC D557L, Fabulous Fred | [Sean Riddle](https://www.seanriddle.com/ffredrom2s.jpg) | 30 of 16,384 | 20 |
+| NEC D650C, Computer Gin | [Sean Riddle](https://www.seanriddle.com/mattelgintopmetalremovedroms.jpg) | 87 of 16,384 | 17 |
+
+Nearly all the wrong uCOM-4 bits are marks read as blank.
+
+The `d8041`, `mk51`, `hp35` and `z8611` orders were checked on reads made with other scripts, not with this reader.
+No dump of a Z8611 was at hand; its order is supported by a sine table and by code without illegal instructions.
+
 Uneven arrays, with the reader before and after it learned about them. The settings were chosen on these
 three photos, so expect less on a new chip:
 
@@ -198,8 +223,7 @@ confirmed ROMs gave 57% to 100%. Data tables lower the figure, and it cannot sho
 wrong order. XL 25, a TMS1000C, gave 60% in the TMS1000 order and 82% in its own. On the 9 bit
 chips, look for `0x080` to `0x08F` followed by `0x100` and up.
 
-Limits: apart from TI chips, only one NEC uCOM-4, the MYK-82 and the CIC 3195A have been read. The bit
-orders of the uCOM-4 and the 3195A are not known here.
+Limits: most reads so far are of TI chips. The bit order of the CIC 3195A is not known here.
 The orders of the TMS1500, TP0320 and TP0456 are not known either, so only their raw bits can be read.
 Rows that are nearly all full and all empty in turn look like wiring and can be misread.
 The uncertain list misses more errors when a photo is badly damaged or the grid is wrong. A photo

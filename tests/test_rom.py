@@ -7,9 +7,10 @@ import numpy as np
 import pytest
 
 from die2rom.rom import (ALIKE, CHIP_LAYOUTS, LOCAL_GAIN, N, ODD, PAIR_LAYOUTS, POOR, RELEARN_LIMIT, UNSURE,
-                         _check_halves, _features, _find_grid, _local_contrast, _outvote_dirt, _relearn, myk82_words,
+                         _check_halves, _features, _find_grid, _local_contrast, _outvote_dirt, _relearn, d8041_bytes,
+                         dmg_bytes, hp35_words, mk51_words, msp430_bytes, myk82_words,
                          parse_known, read_bits, read_pairs, read_rom, solve_layout, tms0980_words, tms1000_bytes, tms1000c_bytes,
-                         tms1400_bytes, tms1700_bytes, verilog)
+                         tms1400_bytes, tms1700_bytes, ucom4_bytes, verilog, z8611_bytes)
 
 
 def _bits(rows, cols, seed=0, share=0.4):
@@ -274,8 +275,52 @@ def test_myk82_layout():
     assert words[0] == 1 and words[31] == 1 and words[255 * 16] == 1 << 31
 
 
+# Marked cells and the words they must give, worked out by hand. The orders come from reads that
+# match a dump or listing; the Z8611's from its published decoder.
+PLACES = {
+    # Page 14 is leftmost, page 0 rightmost; the address counts up from the bottom row.
+    "ucom4": (ucom4_bytes, 2048, [(127, 0), (126, 15), (0, 127)], {14 * 128: 0x80, 1: 0x80, 127: 1}),
+    # Blocks 8 to 15, then 7 down to 0.
+    "d8041": (d8041_bytes, 1024, [(0, 0), (63, 15), (5, 112 + 8)], {8 * 64: 0x80, 63: 0x80, 7 * 64 + 5: 1}),
+    "dmg": (dmg_bytes, 256, [(0, 0), (1, 0), (0, 127)], {0: 0x80, 1: 0x80, 240: 1}),
+    # Two bytes of a word lie side by side, the low one to the right.
+    "msp430": (msp430_bytes, 1024, [(0, 15), (0, 7), (63, 112)], {0: 0x80, 1: 0x80, 1023: 1}),
+    "mk51": (mk51_words, 1024, [(0, 0), (1, 351), (63, 1)], {0: 1, 15 * 64 + 1: 1 << 21, 127: 1}),
+    # Bits run up in tens of 8 columns from the right; words run down the rows.
+    "hp35": (hp35_words, 256, [(0, 0), (31, 79), (1, 1)], {0: 1, 255: 1 << 9, 9: 1}),
+    # The first two rows are the maker's test ROM; rows 4 and 5 are swapped.
+    "z8611": (z8611_bytes, 4096, [(0, 0), (2, 30), (5, 128 + 1), (4, 0)], {0: 1, 64: 0x10, 96 + 15: 1}),
+}
+
+
+@pytest.mark.parametrize("name", PLACES)
+def test_chip_layout_places(name):
+    reorder, size, cells, expected = PLACES[name]
+    bits = np.zeros(SHAPES[name], bool)
+    bits[tuple(np.transpose(cells))] = True
+    words = reorder(bits)
+    assert len(words) == size
+    assert {int(a): int(words[a]) for a in np.flatnonzero(words)} == expected
+
+
+def test_same_size_layouts_differ():
+    # Falsification: these arrays have one size, so only the order tells the chips apart.
+    same = [n for n in CHIP_LAYOUTS if SHAPES[n] == (64, 128)]
+    bits = _bits(64, 128, seed=13)
+    assert len(same) >= 4
+    assert len({CHIP_LAYOUTS[n][0](bits).tobytes() for n in same}) == len(same)
+
+
+def test_z8611_needs_the_test_rows():
+    # Adversarial: a box without the two test ROM rows would shift every address.
+    with pytest.raises(ValueError, match="z8611"):
+        z8611_bytes(np.zeros((128, 256), bool))
+
+
 SHAPES = {"tms1000": (64, 128), "tms1000c": (64, 128), "tms1400": (128, 256),
-          "tms1700": (32, 128), "tms0980": (128, 144), "myk82": (256, 544)}
+          "tms1700": (32, 128), "tms0980": (128, 144), "myk82": (256, 544),
+          "ucom4": (128, 128), "d8041": (64, 128), "dmg": (16, 128), "msp430": (64, 128),
+          "mk51": (64, 352), "hp35": (32, 80), "z8611": (130, 256)}
 
 
 @pytest.mark.parametrize("name", CHIP_LAYOUTS)
@@ -288,6 +333,8 @@ def test_chip_layout_uses_every_cell_once(name):
                 for k in range(18))
     if name == "myk82":
         cells = cells[:, (np.arange(544) % 34 > 0) & (np.arange(544) % 34 < 33)]   # no guards
+    if name == "z8611":
+        cells = cells[2:]   # no test ROM
     assert sorted(found.ravel()) == sorted(cells.ravel())
 
 
