@@ -13,22 +13,79 @@ SPOTS = 12000          # spots looked for in each photo
 DISTINCT = 0.75        # a match must be this much closer than the next best, as cells all look alike
 NEAR = 3.0             # px, in the reduced photo, that a matched spot may be off
 MATCHES = 50           # fewer matching spots do not count: 10 pairs of other chips gave up to 18
+OVERLAP = 0.6          # least likeness where photos overlap; dusty true fits gave 0.83, chance ones 0
+REACH = 40             # px, in the reduced photo; a better fit this near means the wrong cell
+SLACK = 2              # px, in the reduced photo, that the best fit may be off
+STRETCH = 1.1          # a fit that stretches a photo more than this one way comes from too thin an overlap
+DETAIL = (1, 8)        # px, in the reduced photo; blurs between which the detail that is compared lies
+OVERLAP_PX = 1000      # an overlap of fewer px, in the reduced photo, proves nothing
 LEAST = 0.05           # confidence below which cells count as equally unsure
 SAME_BITS = 0.9        # photos of one ROM agree on at least this share of marks and of blanks
 
 
-def _spots(image):
-    """Distinct spots of a photo: (positions in px, descriptions, reduction)."""
+def _reduced(image):
+    """A photo in grey, reduced to SIDE: (grey, reduction)."""
     grey = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     scale = min(1.0, SIDE / max(grey.shape))
-    grey = cv2.resize(grey, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    return cv2.resize(grey, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA), scale
+
+
+def _spots(image):
+    """Distinct spots of a photo: (positions in px, descriptions, reduction)."""
+    grey, scale = _reduced(image)
     # Even out light and dark parts, as exposures differ.
     grey = cv2.createCLAHE(3, (8, 8)).apply(grey)
     points, about = cv2.SIFT_create(SPOTS).detectAndCompute(grey, None)
     return (np.float32([p.pt for p in points]).reshape(-1, 2) + 0.5) / scale - 0.5, about, scale
 
 
-def align(first, other):
+def overlap_match(first, other, matrix, known=None):
+    """How alike two photos are where they overlap: 1 = the same, 0 = unrelated or misplaced.
+
+    known is a mask of the px of the first that show something, for a mosaic that is not full yet.
+    """
+    (a, scale_a), (b, scale_b) = _reduced(first), _reduced(other)
+    small = np.diag([scale_b, scale_b, 1]) @ matrix @ np.diag([1 / scale_a, 1 / scale_a, 1])
+    b, seen = bring(b, small, a.shape[1::-1])
+    if known is not None:
+        seen &= cv2.resize(known.astype(np.uint8), a.shape[1::-1], interpolation=cv2.INTER_NEAREST) > 0
+    # Blurring draws in what lies outside, so make that plain and keep off the edge.
+    if seen.any():
+        a, b = (np.where(seen, i, i[seen].mean()) for i in (a, b))
+    seen = cv2.erode(seen.astype(np.uint8), np.ones((9, 9), np.uint8), borderValue=0) > 0
+    if seen.sum() < OVERLAP_PX:
+        return 0.0
+    fine, coarse = DETAIL
+    a, b = (cv2.GaussianBlur(i, (0, 0), fine) - cv2.GaussianBlur(i, (0, 0), coarse)
+            for i in (a.astype(np.float32), b.astype(np.float32)))
+    a, b = (np.where(seen, i - i[seen].mean(), 0) for i in (a, b))
+    size = float(np.sqrt((a ** 2).sum() * (b ** 2).sum()))
+    if not size:
+        return 0.0
+
+    # Likeness for each small shift; if another one fits better, this is the wrong cell.
+    padded = [cv2.copyMakeBorder(i, 0, REACH, 0, REACH, cv2.BORDER_CONSTANT) for i in (a, b)]
+    joint = np.fft.irfft2(np.conj(np.fft.rfft2(padded[1])) * np.fft.rfft2(padded[0]), padded[0].shape)
+    near = np.roll(joint, (REACH, REACH), (0, 1))[:2 * REACH + 1, :2 * REACH + 1] / size
+    down, right = np.unravel_index(near.argmax(), near.shape)
+    if max(abs(down - REACH), abs(right - REACH)) > SLACK:
+        return 0.0
+    return float(near[REACH, REACH])
+
+
+def _stretch(shape, matrix):
+    """How far from its true shape a photo comes out: 1 = not at all, 2 = twice as long one way."""
+    h, w = shape[:2]
+    try:
+        back = np.linalg.inv(matrix)
+    except np.linalg.LinAlgError:
+        return np.inf
+    corners = cv2.perspectiveTransform(np.float32([[(0, 0), (w, 0), (w, h), (0, h)]]), back)[0]
+    sides = np.hypot(*(np.roll(corners, -1, axis=0) - corners).T) / (w, h, w, h)
+    return float(sides.max() / max(sides.min(), 1e-9))
+
+
+def align(first, other, known=None):
     """Matrix that takes px of the first photo to px of the other, or None if they do not match."""
     (a, about_a, _), (b, about_b, scale) = _spots(first), _spots(other)
     if about_a is None or about_b is None or min(len(a), len(b)) < MATCHES:
@@ -41,6 +98,9 @@ def align(first, other):
     matrix, good = cv2.findHomography(a[[p.queryIdx for p in pairs]], b[[p.trainIdx for p in pairs]],
                                       cv2.RANSAC, NEAR / scale, maxIters=5000)
     if matrix is None or good.sum() < MATCHES:
+        return None
+    # Cells repeat, so many spots can agree on a wrong place; the photos themselves tell.
+    if _stretch(other.shape, matrix) > STRETCH or overlap_match(first, other, matrix, known) < OVERLAP:
         return None
     return matrix
 
@@ -112,7 +172,7 @@ def stitch(photos):
     while left:
         # A photo may only touch one that is added later, so go round until none fits.
         for i in left:
-            matrix = align(whole, photos[i])
+            matrix = align(whole, photos[i], seen)
             if matrix is not None:
                 break
         else:
