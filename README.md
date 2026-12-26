@@ -269,6 +269,22 @@ It warns if the contents leave the order open, as blank halves do, and refuses c
 are not blank, because those can match by chance. 8192 bits take about 4 seconds, or 30 if nothing fits; 131,072 bits
 about 80 seconds, or 9 minutes (estimated).
 
+Well-known tables in a ROM can be looked for, misread or not:
+
+```bash
+python -m die2rom.tables runs/rom/rom.bin
+```
+
+It knows the AES and DES tables, the constants of SHA-256 and MD5, nine CRC tables, 16 bit squares, powers of ten and
+the hex digits: with either byte first or split into bytes, in every byte or every second one, and with the data lines
+inverted or in reverse order. `--table FILE` looks for a piece of your own, such as a part of a related ROM. A table that
+is found supports the order the ROM was read in. The bits that differ from it are listed, with their cells if `rom.json` lies
+beside `rom.bin`: they are likely misreads, unless the chip has a table of its own. `rom.bin` is not changed.
+
+In made-up ROMs with 5% misreads it found every table each time, but powers of ten and hex digits only 4 times of 5.
+In 1 MB of Linux libraries, taken as real code and data, it raised no false hit. It has not found a table in a die photo yet;
+three MOS 6530 dumps hold none of these. 64 KB take 4 seconds.
+
 How well it did, against electronic dumps made by Kevin Horton (Kevtris):
 
 | Chip | Photo | Wrong bits |
