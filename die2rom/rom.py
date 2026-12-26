@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 
 from die2rom import combine, ledger, pipeline
-from die2rom.repair import PARITY_DOUBT, find_flips, parity_errors
+from die2rom.repair import PARITY_DOUBT, find_flips, parity_errors, solve_flips
 
 N = 9                  # samples per patch side
 PATTERNS = 30          # leading appearance patterns used to tell cells apart
@@ -83,6 +83,7 @@ ALIKE = 0.6             # marks of two banks that look less alike than this were
 SAME = 0.9             # banks at least this alike need not be read together
 LEADS = 3              # best banks whose grid is tried on all others
 IN_VIEW = 0.99         # share of the array another photo must show where it is read as a whole
+EVEN = 0.45            # from this share of marks on, which kind is the rarer one is chance
 TILTED = 0.5           # warn when a line leaves its row by this many cells across the array
 WORD_BITS = 8          # bits per word the layout solver assembles
 SOLVE_LIST = 10        # best solver candidates kept in rom.json
@@ -109,8 +110,12 @@ _UCOM4_PAGES = (14, 15, 13, 12, 10, 11, 9, 8, 6, 7, 5, 4, 2, 3, 1, 0)
 LAYOUT_GAPS = {"tms1000": (16, 8), "tms1000c": (16, 8), "dmg": (8, 8), "mcs6530": (16, 8)}
 # The same for rows, as in --row-gap.
 LAYOUT_ROW_GAPS = {"tms0800": (5, 5)}
+# Gaps between rows that only some chips of a family have; tried where the first grid leaves out marks.
+SOME_ROW_GAPS = {"tms0980": (64, 64)}
 # Strap columns of the TMC0430, one after every 24 bits and one amid the last 24.
 TMC0430_STRAPS = (*range(24, 375, 25), 387)
+# Strap columns of the CD2610, a TMS6125 speech memory, counted from its left strap.
+TMS6125_STRAPS = (0, 65, 130, 195, 228)
 # TMS1000 code: pages of 64 bytes, of which 0x10-0x1F load a page and 0x80 up branch or call.
 CODE_LAYOUTS = ("tms1000", "tms1000c", "tms1400")
 PAGE_BYTES = 64
@@ -297,6 +302,16 @@ def tmc0430_bytes(bits):
     return sum(bits[row, col - 48 * b].astype(np.uint8) << b for b in range(8))
 
 
+def tms6125_bytes(bits):
+    """Reorder a TI TMS6125 speech memory (128 x 261, straps counted as columns) into bytes."""
+    _need("tms6125", bits.shape == (128, 261), "128 rows and 261 columns, straps included")
+    bits = np.delete(bits, TMS6125_STRAPS, axis=1)
+    # Rows, columns and the data bits all run backwards.
+    address = np.arange(4096)
+    row, col = 127 - (address & 127), 255 - (address >> 7)
+    return sum(bits[row, col - 32 * b].astype(np.uint8) << b for b in range(8))
+
+
 # Known chip orders: how to reorder the bits, and the word width.
 CHIP_LAYOUTS = {"tms1000": (tms1000_bytes, 8), "tms1000c": (tms1000c_bytes, 8),
                 "tms1400": (tms1400_bytes, 8), "tms1700": (tms1700_bytes, 8),
@@ -305,7 +320,7 @@ CHIP_LAYOUTS = {"tms1000": (tms1000_bytes, 8), "tms1000c": (tms1000c_bytes, 8),
                 "msp430": (msp430_bytes, 8), "mk51": (mk51_words, 22), "hp35": (hp35_words, 10),
                 "z8611": (z8611_bytes, 8), "mcs6530": (mcs6530_bytes, 8),
                 "kr3600": (kr3600_words, 10), "tms0800": (tms0800_words, 11),
-                "tmc0430": (tmc0430_bytes, 8)}
+                "tmc0430": (tmc0430_bytes, 8), "tms6125": (tms6125_bytes, 8)}
 PAIR_LAYOUTS = ("myk82",)  # chips whose contacts each serve two bits
 
 
@@ -366,15 +381,23 @@ def _file_cells(shape, layout):
     return np.where(file_bits(np.ones(shape, bool)), number, -1)
 
 
-def repair_bits(bits, doubt, layout, dump):
+def repair_bits(bits, doubt, layout, dump, others=()):
     """Cells to flip so that rom.bin gets the CRC-32 and SHA-1 in dump, or None.
 
-    doubt is higher for less certain cells.
+    doubt is higher for less certain cells; others are further ways to measure it.
     """
     cells = _file_cells(bits.shape, layout)
     used = np.flatnonzero(cells >= 0)
-    order = used[np.argsort(-doubt.ravel()[cells[used]], kind="stable")]
-    flips = find_flips(_to_file(bits, layout), *dump, order)
+    data = _to_file(bits, layout)
+
+    def by(doubt):
+        return used[np.argsort(-doubt.ravel()[cells[used]], kind="stable")]
+
+    # The quick solver only sees the most doubtful cells, so try every measure of doubt first.
+    flips = None
+    for other in others:
+        flips = flips or solve_flips(data, *dump, by(other))
+    flips = flips or find_flips(data, *dump, by(doubt))
     if flips is None:
         return None
     return sorted((int(cells[i]) // bits.shape[1], int(cells[i]) % bits.shape[1]) for i in flips)
@@ -1763,6 +1786,13 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
             column_gap = LAYOUT_GAPS[layout]
             z, across, down, oddness, missed, bank_quality, alike = again
             blank = (z > 0).mean(axis=0) < BLANK
+    # A strap between rows, read as a row, pushes the last row out of the grid.
+    if missed and not (row_gap or pairs or sides) and len(boxes) == 1 and layout in SOME_ROW_GAPS:
+        again = read_banks(image, boxes, bank_rows, bank_cols, column_gap, row_gap=SOME_ROW_GAPS[layout])
+        if again[5][0] > bank_quality[0]:
+            row_gap = SOME_ROW_GAPS[layout]
+            z, across, down, oddness, missed, bank_quality, alike = again
+            blank = (z > 0).mean(axis=0) < BLANK
     # Other photos show cells that dust or blur hides in this one.
     reads, photos = [(z, oddness)], []
     for path, *place in also:
@@ -1793,7 +1823,8 @@ def read_rom(image_path, out_dir, rows, cols, box=None, invert=False, layout="ra
 
     # Search the misread bits that a known dump gives away.
     if dump:
-        flips = repair_bits(bits, np.maximum(UNSURE / (np.abs(z) + 1e-9), oddness / ODD), layout, dump)
+        unclear, odd = UNSURE / (np.abs(z) + 1e-9), oddness / ODD
+        flips = repair_bits(bits, np.maximum(unclear, odd), layout, dump, (unclear, odd, odd + (unclear > 1)))
         if flips:
             bits = bits.copy()
             bits[tuple(np.transpose(flips))] ^= True
@@ -1958,6 +1989,9 @@ def main():
         print(f"warning: bank {', '.join(poor)} (from top left) does not split cleanly")
     if report["banks_alike"] < ALIKE:
         print("warning: marks do not look alike in all banks, so some may be misread or inverted")
+    if EVEN < report["share_of_marks"] < 1 - EVEN:
+        print("warning: about as many marks as blanks, so either may have been taken for the mark; "
+              "all bits may need to be turned over (--invert)")
     if report["quality"] < POOR:
         print("warning: the cells do not split cleanly in every row and column, so the bits may show "
               "the wiring and not the marks")

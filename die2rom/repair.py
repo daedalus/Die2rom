@@ -14,6 +14,9 @@ import numpy as np
 CRC_POLYNOMIAL = 0xEDB88320
 POOL = 200             # most doubtful bits, of which several may be wrong at once
 POOL_FLIPS = 3         # flips taken from the pool on each side of the search
+SOLVE_POOL = 48        # most doubtful bits of which any number may be wrong
+SOLVE_POOL_ONE = 36    # the same where one more bit may be wrong anywhere
+SOLVE_MOST = 14        # and most of them that may then be wrong
 REACH = 32768          # most doubtful bits of which any two may be wrong as well
 ONE_MORE = (40, 120)   # most doubtful bits of which 6 may be wrong beside any one other
 CHUNK = 1 << 23        # pairs looked up at a time
@@ -72,15 +75,89 @@ def _with_one_more(joint, effects):
         yield (joint[start:start + step, None] ^ effects[None]).ravel(), start
 
 
+def _reduce(effects):
+    """Solve for sums of effects: ([effect, members, its own CRC bit], [sets without effect]).
+
+    Members are bit masks. No other reduced effect has a reduced effect's own CRC bit.
+    """
+    basis, silent = [], []
+    for i, effect in enumerate(effects):
+        value, members = int(effect), 1 << i
+        for other, others, own in basis:
+            if value >> own & 1:
+                value, members = value ^ other, members ^ others
+        if not value:
+            silent.append(members)
+            continue
+        top = value.bit_length() - 1
+        basis = [(v ^ value, m ^ members, own) if v >> top & 1 else (v, m, own) for v, m, own in basis]
+        basis.append((value, members, top))
+    return basis, silent
+
+
+def _fits(goals, effects):
+    """Sets of effects that add up to a goal, as (place in goals, mask of members)."""
+    basis, silent = _reduce(effects)
+    left = goals.astype(np.uint64)
+    members = np.zeros(len(goals), np.uint64)
+    for value, mask, own in basis:
+        on = left >> np.uint64(own) & np.uint64(1) > 0
+        left[on] ^= np.uint64(value)
+        members[on] ^= np.uint64(mask)
+
+    # Every sum of sets without effect gives another answer.
+    spare = np.zeros(1, np.uint64)
+    for mask in silent:
+        spare = np.r_[spare, spare ^ np.uint64(mask)]
+    for i in np.flatnonzero(left == 0):
+        for mask in members[i] ^ spare:
+            yield int(i), int(mask)
+
+
+def solve_flips(data, crc, sha1, order):
+    """Like find_flips, for any number of wrong bits among the first SOLVE_POOL.
+
+    Or up to SOLVE_MOST among the first SOLVE_POOL_ONE and one more among the first REACH.
+    A CRC-32 is 32 linear equations, so about that many unknown bits can be worked out,
+    however many are wrong, and the SHA-1 picks among the few sets that remain.
+    """
+    order = np.asarray(order)
+    effects = bit_effects(len(data))
+    goal = np.uint32(zlib.crc32(data) ^ crc)
+
+    def flipped(bits):
+        changed = bytearray(data)
+        for bit in bits:
+            changed[bit // 8] ^= 1 << bit % 8
+        return hashlib.sha1(changed).hexdigest() == sha1
+
+    pool = order[:SOLVE_POOL].tolist()
+    for _, mask in _fits(np.array([goal]), effects[pool]):
+        bits = [bit for i, bit in enumerate(pool) if mask >> i & 1]
+        if flipped(bits):
+            return sorted(bits)
+    pool, near = order[:SOLVE_POOL_ONE].tolist(), order[SOLVE_POOL_ONE:REACH]
+    for i, mask in _fits(effects[near] ^ goal, effects[pool]):
+        if mask.bit_count() > SOLVE_MOST:
+            continue
+        bits = [int(near[i]), *(bit for k, bit in enumerate(pool) if mask >> k & 1)]
+        if flipped(bits):
+            return sorted(bits)
+    return None
+
+
 def find_flips(data, crc, sha1, order):
     """Bits (byte * 8 + bit) to flip so that data gets these checksums, or None.
 
     order lists the bits that may be wrong, most doubtful first. Finds up to 6 wrong bits
     in the pool, up to 3 there and any 2 among the first REACH, or up to 6 among the first
-    of ONE_MORE and any one.
+    of ONE_MORE and any one. What solve_flips finds comes first, as it is quicker.
     """
     if hashlib.sha1(data).hexdigest() == sha1:
         return []
+    solved = solve_flips(data, crc, sha1, order)
+    if solved is not None:
+        return solved
     order = np.asarray(order)
     effects = bit_effects(len(data))
     goal = np.uint32(zlib.crc32(data) ^ crc)
