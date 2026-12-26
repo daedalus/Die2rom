@@ -9,13 +9,62 @@ import numpy as np
 import pytest
 
 from die2rom import rom
-from die2rom.rom import (ALIKE, CHIP_LAYOUTS, LOCAL_GAIN, N, ODD, PAIR_LAYOUTS, POOR, RELEARN_LIMIT, TMC0430_STRAPS,
-                         TMC0350_STRAPS, TMS6125_STRAPS, UNSURE,
-                         _add_outlines, _check_halves, _features, _find_grid, _local_contrast, _outvote_dirt, _relearn, d8041_bytes,
-                         _file_cells, _tilt, _to_file, code_check, dmg_bytes,
-                         flatten, hp35_words, kr3600_words, mcs6530_bytes, mk51_words, msp430_bytes, myk82_words, parse_dump,
-                         parse_known, parse_parity, pic7040_bytes, read_bits, read_pairs, read_rom, read_sides, repair_bits, solve_layout, tmc0350_bytes, tmc0430_bytes, tms0800_words, tms0980_words, tms1000_bytes, tms1000c_bytes,
-                         tms1400_bytes, tms1700_bytes, tms6125_bytes, ucom4_bytes, verilog, z8611_bytes)
+from die2rom.rom import (
+    ALIKE,
+    CHIP_LAYOUTS,
+    LOCAL_GAIN,
+    ODD,
+    PAIR_LAYOUTS,
+    POOR,
+    RELEARN_LIMIT,
+    TMC0350_STRAPS,
+    TMC0430_STRAPS,
+    TMS6125_STRAPS,
+    UNSURE,
+    N,
+    _add_outlines,
+    _check_halves,
+    _features,
+    _file_cells,
+    _find_grid,
+    _local_contrast,
+    _outvote_dirt,
+    _relearn,
+    _tilt,
+    _to_file,
+    code_check,
+    d8041_bytes,
+    dmg_bytes,
+    flatten,
+    hp35_words,
+    kr3600_words,
+    mcs6530_bytes,
+    mk51_words,
+    msp430_bytes,
+    myk82_words,
+    parse_dump,
+    parse_known,
+    parse_parity,
+    pic7040_bytes,
+    read_bits,
+    read_pairs,
+    read_rom,
+    read_sides,
+    repair_bits,
+    solve_layout,
+    tmc0350_bytes,
+    tmc0430_bytes,
+    tms0800_words,
+    tms0980_words,
+    tms1000_bytes,
+    tms1000c_bytes,
+    tms1400_bytes,
+    tms1700_bytes,
+    tms6125_bytes,
+    ucom4_bytes,
+    verilog,
+    z8611_bytes,
+)
 
 
 def _bits(rows, cols, seed=0, share=0.4):
@@ -998,7 +1047,7 @@ def _film_banks(grid, pitch=16, space=60, noise=30, outline=0.7):
     for i, bits in enumerate(bits for line in grid for bits in line):
         rng = np.random.default_rng(i)
 
-        def film():
+        def film(rng=rng):
             return np.dstack([130 + 60 * np.sin(rng.uniform(-1, 1) * x / 40 + rng.uniform(-1, 1) * y / 40
                                                 + rng.uniform(0, 6)) for _ in range(3)])
         around, inside = film(), film()

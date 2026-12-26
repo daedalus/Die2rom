@@ -4,8 +4,16 @@ import zlib
 import numpy as np
 import pytest
 
-from die2rom.repair import (PARITY_DOUBT, POOL, SOLVE_POOL, SOLVE_POOL_ONE, bit_effects, find_flips, parity_errors,
-                            solve_flips)
+from die2rom.repair import (
+    PARITY_DOUBT,
+    POOL,
+    SOLVE_POOL,
+    SOLVE_POOL_ONE,
+    bit_effects,
+    find_flips,
+    parity_errors,
+    solve_flips,
+)
 
 
 def _spoil(data, flips):

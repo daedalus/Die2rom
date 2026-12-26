@@ -5,8 +5,19 @@ import io
 import pytest
 
 from die2rom import crawl
-from die2rom.crawl import (MIN_DELAY, REFUSALS, RETRIES, SITES, Crawler, Fetcher, file_path, is_allowed,
-                           page_links, parse_robots, retry_after)
+from die2rom.crawl import (
+    MIN_DELAY,
+    REFUSALS,
+    RETRIES,
+    SITES,
+    Crawler,
+    Fetcher,
+    file_path,
+    is_allowed,
+    page_links,
+    parse_robots,
+    retry_after,
+)
 
 PHOTO = b"\xff\xd8" + bytes(range(256)) * 1200      # 300 KB
 HTML, JPEG, TEXT = "text/html", "image/jpeg", "text/plain"

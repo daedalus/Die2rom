@@ -6,10 +6,11 @@ measured from one photograph. It does not identify what a structure does.
 Measurements are made on windows laid out on one global grid. Tiles only decide
 which windows are computed together, so tile size never changes the result.
 """
-from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
 import cv2
 import numpy as np
 

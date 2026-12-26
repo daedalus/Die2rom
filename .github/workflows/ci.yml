@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+# A newer push to a PR supersedes its checks; each master commit keeps its own.
+concurrency:
+  group: ci-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Lint with ruff
+        run: |
+          pip install "$(grep '^ruff==' requirements-dev.txt)"
+          ruff check .
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      # One version's failure must not cancel the other's results.
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.13"]
+    env:
+      # One thread per test process; more only get in each other's way.
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      # Without Icarus Verilog the Verilog test is skipped; OpenCV needs libGL.
+      - name: Install Icarus Verilog and libGL
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y iverilog libgl1
+          command -v iverilog
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+      - name: Run tests
+        run: python -m pytest -q -n auto --timeout=300 --durations=10
+
+  # crawl.py must run by itself on Python 3.9, without any packages.
+  crawler:
+    runs-on: ubuntu-24.04  # later images have no Python 3.9
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.9"
+      - name: Run the crawler alone
+        run: |
+          cp die2rom/crawl.py "$RUNNER_TEMP/crawl.py"
+          cd "$RUNNER_TEMP"
+          python crawl.py --list

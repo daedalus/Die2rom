@@ -1,0 +1,6 @@
+-r requirements.txt
+pytest>=7.0
+pytest-timeout>=2.3
+pytest-xdist>=3.5
+pre-commit>=3.0
+ruff==0.17.1

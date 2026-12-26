@@ -1,0 +1,22 @@
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+
+# crawl.py is copied to other machines by itself and promises Python 3.9.
+[tool.ruff.per-file-target-version]
+"die2rom/crawl.py" = "py39"
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle errors
+    "W",    # pycodestyle warnings
+    "F",    # pyflakes
+    "I",    # isort
+    "UP",   # pyupgrade
+    "B",    # flake8-bugbear
+    "SIM",  # flake8-simplify
+]
+ignore = [
+    "E501",  # line too long
+    "B905",  # zip() without strict=, which would change what the code accepts
+]
