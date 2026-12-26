@@ -120,10 +120,13 @@ last row shows the limit: at about 9 px per cell a bad shot can be sure of wrong
 add nothing.
 
 If someone has published the checksums of a dump, `--dump CRC SHA1` (as [MAME](https://www.mamedev.org/) lists
-them) tells whether `rom.bin` matches. If not, it looks for the misread bits: up to 6 among the 200 most doubtful
+them) tells whether `rom.bin` matches. If not, it looks for the misread bits. A CRC-32 is 32 linear equations, so any number
+of errors among the 48 most doubtful cells is solved for directly, as is up to 14 among the 36 most doubtful plus one anywhere; the SHA-1
+picks the right set. Doubt is measured in several ways, each tried in turn. After that comes a wider search: up to 6 among the 200 most doubtful
 cells, 3 there and any 2 others, or 6 among the 120 most doubtful and any one other. The changed bits are listed as
 `repaired` in `rom.json`; the SHA-1 leaves no doubt about them, but they come from the dump, not from the photo.
 The search takes seconds, or a minute or more where it fails. On 7 TI chips with 1 to 7 wrong bits it found all of them.
+The solver came later and found 8, 8 and 9 wrong bits on three more, mostly cells under dirt, each in seconds.
 
 If the words have a parity bit, `--parity odd 9 rows` corrects misread bits without a dump: here 9 bits per word, with
 all first bits in the top ninth of the rows (`cols`: of the columns). How often parity fails for cells that look alike
@@ -162,8 +165,9 @@ from 7 chips, some wrong order had more repeats than the right one. Trace the de
 | `z8611` | Zilog Z8611, without its test ROM | 130 × 256 | 8 bits |
 | `mcs6530` | MOS 6530, data lines at the left | 128 × 64 | 8 bits |
 | `kr3600` | SMC KR3600 keyboard encoder | 36 × 100 | 10 bits |
-| `tms0800` | TI TMS0801, TMS0855 calculators, needs `--invert` | 55 × 64 | 11 bits |
+| `tms0800` | TI TMS0801, TMS0855 calculators, needs `--invert`; TMC0805, without | 55 × 64 | 11 bits |
 | `tmc0430` | TI TMC0430 GROM (TI-99/4A), 16 straps counted as columns | 128 × 400 | 8 bits |
+| `tms6125` | TI CD2610 speech memory (TMS6125), 5 straps counted as columns | 128 × 261 | 8 bits |
 
 The TMS1000 order is Sean Riddle's published bit map. The others were worked out from ROMs that match
 [MAME](https://www.mamedev.org/)'s checksums. The MYK-82 order is
@@ -176,7 +180,9 @@ the KR3600's [Sean Riddle's](https://seanriddle.com/kr3600.html) table, and the 
 [Veniamin Ilmer's](https://github.com/veniamin-ilmer/decoding_rom). In `rom.bin` a 9, 10 or 11 bit word takes two
 bytes and a 22 or 32 bit word four, high byte first. `--invert` reads a mark as 0. `--column-gap EVERY FIRST`
 says where ground lines sit, if you know (`16 8` on the TMS1000; `--layout tms1000` and `tms1000c` set it by themselves where
-many columns are blank, and `dmg` and `mcs6530` try `8 8` and `16 8` where the first grid leaves out marks). `--row-gap EVERY FIRST` is the same for rows; `tms0800` sets `5 5`.
+many columns are blank, and `dmg` and `mcs6530` try `8 8` and `16 8` where the first grid leaves out marks). `--row-gap EVERY FIRST` is the same for rows; `tms0800` sets `5 5`, and `tms0980` tries `64 64`
+where the first grid leaves out marks, as some of these chips have a strap halfway down. The reader takes the rarer kind of cell for the mark; it warns where
+both are about as common, as then all bits may be turned over.
 Where straps are as wide as a column but not evenly spaced, count them in `--cols` and drop them after reading, as `tmc0430` does.
 
 On some chips every contact serves two bits, one above it and one below. Add `--pairs` for those:
@@ -283,13 +289,14 @@ three photos, so expect less on a new chip:
 Many of the wrong Milandr cells look clean and empty in the photo, so doubt cannot be raised. All three reads
 warn about marks in a gap; on these chips that is a strap with contacts of its own.
 
-Three reads checked against a dump or listing made without the photo, or by the photo's owner:
+Four reads checked against a dump or listing made without the photo, or by the photo's owner:
 
 | Chip | Photo | Wrong bits | Not listed as uncertain | Checked against |
 |---|---|---|---|---|
 | MOS 6530-004, metal still on, 6 px a cell | [Hans Otten's site](http://retro.hansotten.nl/6502-sbc/6530-6532/tim-6530-004/6530-004-dissected/) | 0 of 8192 | 0 | [dump](http://retro.hansotten.nl/uploads/riot653x/ROMS/6530-004.bin) |
 | SMC KR3600 | [Sean Riddle](https://seanriddle.com/kr3600acid.jpg) | 0 of 3600 | 0 | his listing |
 | TI TMS0855 | [Sean Riddle](https://seanriddledecap.blogspot.com/) | 5 of 3520; 868 without `--row-gap` | 0 | [electrical dump](http://www.datamath.org/Chips/ROM/TMS0855_ROM.txt) |
+| TI TMC0805 (Sinclair Scientific), metal still on, 6 px a row | [Datamath, photo by John McMaster](http://www.datamath.org/Chips/JPEG_TMS0800.htm) | 12 of 3520 | 1 | [electrical dump](http://www.datamath.org/Chips/ROM/TMC0805_ROM.txt) |
 
 The GROM of the TI-99/4A Disk Manager 2 ([photo](https://seanriddledecap.blogspot.com/), TMC0430) is the coarsest array read so far, 4.3 px a
 column. Its text can be read, with 75 of 7640 bits wrong in the words that are plain to see, 35 of them not listed as uncertain, so it does not match
@@ -299,6 +306,9 @@ That photo also showed a new way to fail: the grid lay half a cell off, on the d
 darkens two cells, so hardly any blank stands alone: 1% of the runs of blanks were one cell long, against 36% on the right grid. The reader now
 checks this and moves the grid. Among 20 older raw files the same check found one bad file, the CD2705B of the Speak & Read. Read anew, 6 bits
 of 18432 were wrong and it has MAME's SHA-1.
+
+Three more old raw files were wrong for plainer reasons, and all three match MAME since: on the TI Programmer the strap halfway down was read as a row, the
+box around the CD2701 of the Speak & Spell cut off its last columns, and the Spelling B's TMC0272 had 8 wrong bits, more than the search could then find.
 
 Another 57 reads of TI chips, two of them of one Battleship die, now have the SHA-1 of a MAME dump:
 

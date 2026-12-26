@@ -9,12 +9,13 @@ import numpy as np
 import pytest
 
 from die2rom import rom
-from die2rom.rom import (ALIKE, CHIP_LAYOUTS, LOCAL_GAIN, N, ODD, PAIR_LAYOUTS, POOR, RELEARN_LIMIT, TMC0430_STRAPS, UNSURE,
+from die2rom.rom import (ALIKE, CHIP_LAYOUTS, LOCAL_GAIN, N, ODD, PAIR_LAYOUTS, POOR, RELEARN_LIMIT, TMC0430_STRAPS,
+                         TMS6125_STRAPS, UNSURE,
                          _check_halves, _features, _find_grid, _local_contrast, _outvote_dirt, _relearn, d8041_bytes,
                          _file_cells, _tilt, _to_file, code_check, dmg_bytes,
                          flatten, hp35_words, kr3600_words, mcs6530_bytes, mk51_words, msp430_bytes, myk82_words, parse_dump,
                          parse_known, parse_parity, read_bits, read_pairs, read_rom, read_sides, repair_bits, solve_layout, tmc0430_bytes, tms0800_words, tms0980_words, tms1000_bytes, tms1000c_bytes,
-                         tms1400_bytes, tms1700_bytes, ucom4_bytes, verilog, z8611_bytes)
+                         tms1400_bytes, tms1700_bytes, tms6125_bytes, ucom4_bytes, verilog, z8611_bytes)
 
 
 def _bits(rows, cols, seed=0, share=0.4):
@@ -304,6 +305,8 @@ PLACES = {
     # Page 2 is leftmost in each bit's 48 columns; the last strap splits a group of 24.
     "tmc0430": (tmc0430_bytes, 6144, [(127, 50), (0, 0), (127, 399)],
                 {0: 1, 47 * 128: 0x40, 6143: 0x80}),
+    # Address 0 is at the bottom right; bit 7 is the leftmost block, after the strap at the edge.
+    "tms6125": (tms6125_bytes, 4096, [(127, 260), (0, 1), (127, 229)], {0: 1, 31 * 128: 1, 4095: 0x80}),
 }
 
 
@@ -411,6 +414,65 @@ def test_tmc0430_ignores_the_straps():
     assert not tmc0430_bytes(bits).any()
 
 
+def test_tms6125_needs_the_straps():
+    # Adversarial: 256 columns are the bits alone, whose grid is uneven.
+    with pytest.raises(ValueError, match="tms6125"):
+        tms6125_bytes(np.zeros((128, 256), bool))
+
+
+def test_tms6125_ignores_the_straps():
+    # Falsification: whatever a strap looks like, it is no bit.
+    bits = np.zeros((128, 261), bool)
+    bits[:, list(TMS6125_STRAPS)] = True
+    assert not tms6125_bytes(bits).any()
+
+
+def _read_by_row_gap(tmp_path, monkeypatch, missed, noise):
+    """read_rom with a reader that says what a plain grid misses, and how noisy the read is with the gap."""
+    seen = []
+
+    def read(image, rows, cols, column_gap=None, row_gap=None):
+        seen.append(row_gap)
+        blur = np.random.default_rng(3).normal(0, noise if row_gap else 0.3, (128, 144))
+        return (np.where(_bits(128, 144), 1.0, -1.0) + blur, np.arange(144) * 5, np.arange(128) * 5,
+                np.zeros((128, 144)), [] if row_gap else missed)
+
+    monkeypatch.setattr(rom, "read_bits", read)
+    cv2.imwrite(str(tmp_path / "die.png"), np.zeros((640, 720, 3), np.uint8))
+    return seen, read_rom(tmp_path / "die.png", tmp_path, 128, 144, layout="tms0980")[2]
+
+
+def test_regression_strap_read_as_a_row(tmp_path, monkeypatch):
+    # TI Programmer: the strap after row 64 was taken for a row, and the last row fell out.
+    seen, report = _read_by_row_gap(tmp_path, monkeypatch, ["bottom"], 0.1)
+    assert seen == [None, (64, 64)] and report["row_gap"] == [64, 64] and report["marks_missed"] == []
+
+
+def test_row_strap_is_not_assumed(tmp_path, monkeypatch):
+    # Falsification: some chips of the family have no strap; a grid that misses nothing stays.
+    seen, report = _read_by_row_gap(tmp_path, monkeypatch, [], 0.1)
+    assert seen == [None] and report["row_gap"] is None
+
+
+def test_row_strap_must_read_clearer(tmp_path, monkeypatch):
+    # Adversarial: marks past the edge may be another circuit; then the gap reads worse.
+    seen, report = _read_by_row_gap(tmp_path, monkeypatch, ["bottom"], 0.5)
+    assert len(seen) == 2 and report["row_gap"] is None
+
+
+@pytest.mark.parametrize("share, warns", [(0.5, True), (0.3, False)])
+def test_warns_of_even_shares(tmp_path, monkeypatch, capsys, share, warns):
+    # TMC0805: 47% marks, and the read came out turned over against that of the TMS0855.
+    bits = _bits(16, 16, seed=5, share=share)
+    monkeypatch.setattr(rom, "read_bits", lambda *_: (
+        np.where(bits, 1.0, -1.0), np.arange(16) * 10, np.arange(16) * 10, np.zeros(bits.shape), []))
+    cv2.imwrite(str(tmp_path / "die.png"), np.zeros((160, 160, 3), np.uint8))
+    monkeypatch.setattr("sys.argv", ["rom", str(tmp_path / "die.png"), "--rows", "16", "--cols", "16",
+                                     "--out", str(tmp_path / "out")])
+    rom.main()
+    assert ("--invert" in capsys.readouterr().out) == warns
+
+
 def _strapped_rows(seed=1):
     """Rows in fives with a narrow and a wide gap in turn, as on the TMS0855; every other five is nearly blank."""
     row = np.arange(40)
@@ -469,7 +531,7 @@ SHAPES = {"tms1000": (64, 128), "tms1000c": (64, 128), "tms1400": (128, 256),
           "ucom4": (128, 128), "d8041": (64, 128), "dmg": (16, 128), "msp430": (64, 128),
           "mk51": (64, 352), "hp35": (32, 80), "z8611": (130, 256),
           "mcs6530": (128, 64), "kr3600": (36, 100), "tms0800": (55, 64),
-          "tmc0430": (128, 400)}
+          "tmc0430": (128, 400), "tms6125": (128, 261)}
 
 
 @pytest.mark.parametrize("name", CHIP_LAYOUTS)
@@ -486,6 +548,8 @@ def test_chip_layout_uses_every_cell_once(name):
         cells = cells[2:]   # no test ROM
     if name == "tmc0430":
         cells = np.delete(cells, TMC0430_STRAPS, axis=1)
+    if name == "tms6125":
+        cells = np.delete(cells, TMS6125_STRAPS, axis=1)
     assert sorted(found.ravel()) == sorted(cells.ravel())
 
 
@@ -1235,6 +1299,18 @@ def test_repair_starts_at_the_doubtful_cells():
         doubt[r, c] = 2
     dump = parse_dump(*_dump(bits, "tms0980"))
     assert repair_bits(spoiled, doubt, "tms0980", dump) == wrong
+
+
+def test_repair_tries_every_measure_of_doubt():
+    # Twelve errors that the first measure thinks sure, but the second does not.
+    bits = _bits(128, 144, seed=24)
+    spoiled, odd = bits.copy(), np.zeros(bits.shape)
+    wrong = [(r * 9 + 2, r * 11 + 5) for r in range(12)]
+    for r, c in wrong:
+        spoiled[r, c] ^= True
+        odd[r, c] = 1
+    dump = parse_dump(*_dump(bits, "tms0980"))
+    assert repair_bits(spoiled, np.zeros(bits.shape), "tms0980", dump, (np.zeros(bits.shape), odd)) == wrong
 
 
 @pytest.mark.parametrize("axis", ["rows", "cols"])

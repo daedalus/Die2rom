@@ -4,7 +4,8 @@ import zlib
 import numpy as np
 import pytest
 
-from die2rom.repair import PARITY_DOUBT, POOL, bit_effects, find_flips, parity_errors
+from die2rom.repair import (PARITY_DOUBT, POOL, SOLVE_POOL, SOLVE_POOL_ONE, bit_effects, find_flips, parity_errors,
+                            solve_flips)
 
 
 def _spoil(data, flips):
@@ -34,6 +35,30 @@ def test_finds_the_wrong_bits(wrong):
     data, order = rng.bytes(512), rng.permutation(4096)
     flips = sorted(int(b) for b in order[wrong])
     assert find_flips(_spoil(data, flips), *_sums(data), order) == flips
+
+
+def test_finds_many_errors_under_dirt():
+    # Any number may be wrong among the most doubtful bits, here 20 of 48: a speck over many cells.
+    rng = np.random.default_rng(4)
+    data, order = rng.bytes(512), rng.permutation(4096)
+    flips = sorted(int(b) for b in order[rng.permutation(SOLVE_POOL)[:20]])
+    assert find_flips(_spoil(data, flips), *_sums(data), order) == flips
+
+
+def test_finds_dirt_and_one_clean_error():
+    # Adversarial: 12 errors under dirt and one in a cell that looks like the surest of all.
+    rng = np.random.default_rng(5)
+    data, order = rng.bytes(512), rng.permutation(4096)
+    flips = sorted(int(b) for b in [*order[rng.permutation(SOLVE_POOL_ONE)[:12]], order[-1]])
+    assert find_flips(_spoil(data, flips), *_sums(data), order) == flips
+
+
+def test_solver_makes_nothing_up():
+    # Falsification: 20 errors, two of them outside the pool. Many sets fit the CRC-32, none the SHA-1.
+    rng = np.random.default_rng(6)
+    data, order = rng.bytes(512), rng.permutation(4096)
+    spoiled = _spoil(data, [int(b) for b in order[[*range(0, 36, 2), 3000, 3500]]])
+    assert solve_flips(spoiled, *_sums(data), order) is None
 
 
 def test_too_many_errors_give_nothing():
