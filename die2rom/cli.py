@@ -1,6 +1,8 @@
 import argparse
 from pathlib import Path
+
 from .pipeline import analyze
+
 
 def main():
     p = argparse.ArgumentParser(description="die2rom image-analysis prototype")

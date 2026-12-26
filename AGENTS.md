@@ -111,6 +111,7 @@ writes them as a Verilog ROM.
 | `tests/test_repair.py` | checksum search and parity tests |
 | `tests/test_rom.py` | ROM reader and solver tests over synthetic arrays |
 | `requirements.txt` | runtime deps: numpy, opencv-python, Pillow |
+| `requirements-dev.txt` | what tests, lint and hooks need |
 
 ## CLI
 
@@ -143,15 +144,18 @@ In `die2rom/pipeline.py`:
 ## Testing
 
 - **Test framework:** pytest
-- **Command:** `.venv/bin/python -m pytest -q` (the Verilog test needs Icarus Verilog)
+- **Command:** `.venv/bin/python -m pytest -q -n auto` (the Verilog test needs Icarus Verilog)
 - **Runtime deps installed in `.venv`:** numpy, opencv-python, Pillow, pytest
 - Synthetic fixtures build images in-memory (`die`, `_cells`, `_maps`) and write to
   `tmp_path` only.
 
 ## Code Quality
 
-- No lint/type-check config in this repo yet. When adding tooling, follow the sibling
-  projects: `ruff format` / `ruff check`, strict mypy, `lizard --CCN=15`.
+- Lint: `ruff check .` (settings in `pyproject.toml`). CI (`.github/workflows/ci.yml`) runs it, the
+  tests on Python 3.10 and 3.13, and `crawl.py` alone on 3.9.
+- A fresh clone has no hooks: run `pip install -r requirements-dev.txt && pre-commit install` once.
+  They run ruff and impactguard; the latter needs Python 3.13 on the machine.
+- Not set up yet: `ruff format` (would reformat most files), strict mypy, `lizard --CCN=15`.
 - `git status` must stay clean of generated images/JSON/tiles; `runs/` and
   `die2rom_run/` are gitignored.
 

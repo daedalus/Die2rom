@@ -51,8 +51,8 @@ Outputs:
 - `tiles/`: enhanced tiles for inspection
 - `candidate.v`: safe Verilog scaffold (no invented logic)
 
-Tests: `pip install pytest && python -m pytest` (one test needs Icarus Verilog and is skipped
-without it)
+Tests: `pip install -r requirements-dev.txt && python -m pytest -n auto` (about 4 minutes on 4 cores;
+one test needs Icarus Verilog and is skipped without it)
 
 ## Read a mask ROM
 

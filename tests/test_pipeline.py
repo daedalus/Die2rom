@@ -4,8 +4,19 @@ import cv2
 import numpy as np
 import pytest
 
-from die2rom.pipeline import (CHANNELS, PITCHES, analyze, estimate_tilt, find_regions, iter_tiles, lattice, level,
-                              merge_coarse, normalize_colors, periodicity_map)
+from die2rom.pipeline import (
+    CHANNELS,
+    PITCHES,
+    analyze,
+    estimate_tilt,
+    find_regions,
+    iter_tiles,
+    lattice,
+    level,
+    merge_coarse,
+    normalize_colors,
+    periodicity_map,
+)
 
 ARRAY = (320, 256, 384, 320)   # x, y, w, h
 PITCH = (12, 16)
@@ -32,7 +43,7 @@ def run(image, tmp_path, **kwargs):
 
 def test_tiles_cover_image():
     seen = np.zeros((700, 1000), int)
-    for x, y, crop in iter_tiles(seen, 256, 32):
+    for _, _, crop in iter_tiles(seen, 256, 32):
         crop += 1
     assert seen.min() >= 1
 
@@ -135,7 +146,10 @@ def _box(x, y, w, h):
 
 def test_merge_coarse():
     left, right, crumb = _box(0, 0, 40, 100), _box(60, 0, 40, 100), _box(200, 0, 10, 10)
-    boxes = lambda regions: [r["bbox_xywh"] for r in regions]
+
+    def boxes(regions):
+        return [r["bbox_xywh"] for r in regions]
+
     # Two arrays already found are not glued together.
     assert boxes(merge_coarse([left, right], [_box(0, 0, 100, 100)])) == boxes([left, right])
     # A fragment gives way to the larger array around it.

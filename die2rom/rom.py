@@ -611,7 +611,7 @@ def _place(profile, n, gap=None):
     if gap and len(found) > 1:
         found = found[1:]
     found.sort(key=lambda f: -f[0])
-    for value, x, group, k, extra in found[:KEEP]:
+    for _, _, group, k, extra in found[:KEEP]:
         reach = 0 if gap else group // 8
         for near in range(max(0, k - reach), min(group, k + reach + 1)) if extra else [k]:
             steps = _gap_steps(n, group, near)
