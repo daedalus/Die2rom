@@ -60,7 +60,7 @@ jobs:
 
   # crawl.py must run by itself on Python 3.9, without any packages.
   crawler:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # later images have no Python 3.9
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
