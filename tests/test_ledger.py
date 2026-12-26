@@ -143,6 +143,22 @@ def test_command_tells_new_from_known(tmp_path, monkeypatch, capsys):
     assert "a.bin" in known and new.startswith("new")
 
 
+def test_regression_lookup_reads_ledger_once(tmp_path, monkeypatch, capsys):
+    # Reading it again for every photo made a long list of photos quadratic.
+    book = tmp_path / "ledger.csv"
+    photos = [_photo(tmp_path, f"{i}.jpg", bytes([i])) for i in range(4)]
+    for photo in photos[::2]:
+        ledger.add(book, photo, "read", rom=f"{photo.stem}.bin")
+    loads, load = [], ledger.load
+    monkeypatch.setattr(ledger, "load", lambda path: loads.append(path) or load(path))
+    monkeypatch.setattr(sys, "argv", ["ledger", str(book), *map(str, photos)])
+    ledger.main()
+    assert capsys.readouterr().out.splitlines() == [
+        f"known: {photos[0]}: read 0.bin", f"new: {photos[1]}",
+        f"known: {photos[2]}: read 2.bin", f"new: {photos[3]}"]
+    assert loads == [book]
+
+
 def test_reader_does_not_repeat_a_photo(tmp_path, monkeypatch, capsys):
     # A 6 x 8 array of dots, seeded.
     marks = np.random.default_rng(3).random((6, 8)) < 0.5

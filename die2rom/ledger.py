@@ -123,13 +123,15 @@ def main():
     if not args.add and not args.ledger.exists():
         p.error(f"no such ledger: {args.ledger}")
     try:
+        # Read once for all images. add reads it each time, as other runs may add lines meanwhile.
+        known = {} if args.add else load(args.ledger)
         for image in args.images:
             if args.add:
                 fresh = add(args.ledger, image, args.add, args.rom, args.photo, args.note,
                             args.rom_sha1)
                 print(f"{'added' if fresh else 'already there'}: {image}")
                 continue
-            rows = lookup(args.ledger, image)
+            rows = known.get(file_sha1(image), [])
             print(f"known: {image}: {describe(rows)}" if rows else f"new: {image}")
     except (OSError, ValueError) as error:
         p.error(str(error))
