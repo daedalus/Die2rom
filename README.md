@@ -196,6 +196,8 @@ many columns are blank, and `dmg` and `mcs6530` try `8 8` and `16 8` where the f
 where the first grid leaves out marks, as some of these chips have a strap halfway down. The reader takes the rarer kind of cell for the mark; it warns where
 both are about as common, as then all bits may be turned over.
 Where straps are as wide as a column but not evenly spaced, count them in `--cols` and drop them after reading, as `tmc0430` does.
+Where gaps come in two sizes, as on the OKI M5268 (one after every 8 columns, a wider one after every 32), read each block between
+the wide gaps as its own bank, with one `--box` each. Read as one array there, the grid slips and thousands of bits are wrong.
 
 On some chips every contact serves two bits, one above it and one below. Add `--pairs` for those:
 
