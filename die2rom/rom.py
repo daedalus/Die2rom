@@ -54,6 +54,8 @@ VOTE_STRANGE = 4.0     # a spot this many spreads from both kinds is dirt and sa
 VOTE_AROUND = 11       # cells across the area whose blanks a cell is compared with
 VOTE_MARK = 0.3        # vote (-1 blank, 1 mark) from which a cell read as blank becomes a mark
 VOTE_DOUBT = 0.2       # and from which it is at least uncertain
+OUTLINE_ALIKE = 0.985  # share of cells the outlines must read the same to add marks of their own
+OUTLINE_MARK = 0.1     # confidence from which an outline is a mark
 CENTER = 1             # spots around the middle that show a mark whose edges look unusual
 CENTER_SURE = 0.9      # a blank more certain than this is not doubted for its middle
 LONE = 0.1             # fewer lone cells than this: the grid lies between the cells
@@ -64,6 +66,7 @@ WIDE = 1.4             # a gap of this many pitches could hide a line
 SIDE_MISSED = 0.2      # what marks just past a side take off a grid's quality
 GAP_MISSED = 0.1       # the same for marks in a gap, where a strap may have contacts of its own
 MAX_CELL = 24          # px; photos with larger cells are reduced first
+SAMPLE_WIDTH = 32000   # most points sampled across at once; OpenCV stops at 32767
 PAIR_CELL = 14         # px per column; photos of shared contacts are reduced to this first
 MAX_SLOPE = 0.03       # px per px; how far a photo of shared contacts may be tilted
 STRIPS = 32            # strips compared to find that slope
@@ -116,6 +119,8 @@ SOME_ROW_GAPS = {"tms0980": (64, 64)}
 TMC0430_STRAPS = (*range(24, 375, 25), 387)
 # Strap columns of the CD2610, a TMS6125 speech memory, counted from its left strap.
 TMS6125_STRAPS = (0, 65, 130, 195, 228)
+# Strap columns of the TMC0350 (CD2319).
+TMC0350_STRAPS = (128, 257, 386, 451)
 # TMS1000 code: pages of 64 bytes, of which 0x10-0x1F load a page and 0x80 up branch or call.
 CODE_LAYOUTS = ("tms1000", "tms1000c", "tms1400")
 PAGE_BYTES = 64
@@ -312,6 +317,29 @@ def tms6125_bytes(bits):
     return sum(bits[row, col - 32 * b].astype(np.uint8) << b for b in range(8))
 
 
+def tmc0350_bytes(bits):
+    """Reorder a TI TMC0350 speech memory (256 x 516, straps counted as columns) into bytes."""
+    _need("tmc0350", bits.shape == (256, 516), "256 rows and 516 columns, straps included")
+    bits = np.delete(bits, TMC0350_STRAPS, axis=1)
+    # Rows, columns and the data bits all run backwards.
+    address = np.arange(16384)
+    row, col = 255 - (address & 255), 511 - (address >> 8)
+    return sum(bits[row, col - 64 * b].astype(np.uint8) << b for b in range(8))
+
+
+def pic7040_bytes(bits):
+    """Reorder a GI PIC7040 (TMS7040 type) array (256 x 128, no straps) into bytes."""
+    _need("pic7040", bits.shape == (256, 128), "256 rows and 128 columns, straps left out")
+    a = np.arange(4096)[:, None] >> np.arange(12) & 1
+    col = sum(line << k for k, line in enumerate(
+        (1 ^ a[:, 8] ^ a[:, 10], a[:, 8], a[:, 4], a[:, 5], a[:, 6], a[:, 7], 1 ^ a[:, 11])))
+    # Within the 32 rows of a data bit, the low address bits are mirrored at every level.
+    row = sum(line << k for k, line in enumerate(
+        (1 ^ a[:, 9], a[:, 1] ^ a[:, 2] ^ a[:, 3], 1 ^ a[:, 1] ^ a[:, 2], a[:, 1], a[:, 0])))
+    # The rows of every other data bit are swapped in pairs.
+    return sum(bits[32 * b + (row ^ (b + 1 & 1)), col].astype(np.uint8) << b for b in range(8))
+
+
 # Known chip orders: how to reorder the bits, and the word width.
 CHIP_LAYOUTS = {"tms1000": (tms1000_bytes, 8), "tms1000c": (tms1000c_bytes, 8),
                 "tms1400": (tms1400_bytes, 8), "tms1700": (tms1700_bytes, 8),
@@ -320,7 +348,8 @@ CHIP_LAYOUTS = {"tms1000": (tms1000_bytes, 8), "tms1000c": (tms1000c_bytes, 8),
                 "msp430": (msp430_bytes, 8), "mk51": (mk51_words, 22), "hp35": (hp35_words, 10),
                 "z8611": (z8611_bytes, 8), "mcs6530": (mcs6530_bytes, 8),
                 "kr3600": (kr3600_words, 10), "tms0800": (tms0800_words, 11),
-                "tmc0430": (tmc0430_bytes, 8), "tms6125": (tms6125_bytes, 8)}
+                "tmc0430": (tmc0430_bytes, 8), "tms6125": (tms6125_bytes, 8),
+                "tmc0350": (tmc0350_bytes, 8), "pic7040": (pic7040_bytes, 8)}
 PAIR_LAYOUTS = ("myk82",)  # chips whose contacts each serve two bits
 
 
@@ -626,8 +655,10 @@ def _patches(stack, xs, ys, cell):
     offsets = np.linspace(-0.5, 0.5, N) * cell
     x = (np.asarray(xs)[:, None] + offsets).ravel().astype(np.float32)
     y = (np.asarray(ys)[:, None] + offsets).ravel().astype(np.float32)
-    channels = [cv2.remap(stack[..., k], *np.meshgrid(x, y), cv2.INTER_LINEAR,
-                          borderMode=cv2.BORDER_REPLICATE) for k in range(stack.shape[2])]
+    # OpenCV limits the width of what it samples, so wide arrays are taken in parts.
+    parts = [np.meshgrid(x[i:i + SAMPLE_WIDTH], y) for i in range(0, len(x), SAMPLE_WIDTH)]
+    channels = [np.hstack([cv2.remap(stack[..., k], *part, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                           for part in parts]) for k in range(stack.shape[2])]
     out = np.stack(channels, axis=-1).reshape(len(ys), N, len(xs), N, -1)
     return out.transpose(0, 2, 1, 3, 4).reshape(len(ys) * len(xs), N, N, -1)
 
@@ -1134,7 +1165,34 @@ def read_bits(image, rows, cols, column_gap=None, row_gap=None):
         raise ValueError("the cells do not fall into two kinds; is the box right?")
     _, z, xs, ys, oddness, missed = _step_half(stack, _close_gap(stack, best, cell), cell)
     raw = _patches(stack, xs, ys, cell)
-    return _check_halves(raw, _outvote_dirt(raw, _relearn(raw, z))), xs, ys, oddness, missed
+    z = _check_halves(raw, _outvote_dirt(raw, _relearn(raw, z)))
+    return _add_outlines(image, xs, ys, z), xs, ys, oddness, missed
+
+
+def _outlines(image, cell):
+    """How sharply each color changes, as an image: dirt that hides the shade of a mark leaves its rim."""
+    soft = cv2.GaussianBlur(image, (0, 0), max(0.6, 0.12 * cell)).astype(np.float32)
+    slopes = [cv2.Sobel(soft, cv2.CV_32F, *way) for way in ((1, 0), (0, 1))]
+    return np.clip(np.sqrt(slopes[0] ** 2 + slopes[1] ** 2), 0, 255).astype(np.uint8)
+
+
+def _add_outlines(image, xs, ys, z):
+    """Turn doubtful blanks into uncertain marks where the outlines alone show one.
+
+    Marks are only ever added: dirt hides marks far more often than it makes them, so
+    averaging both reads, or letting them vote, loses more than it finds.
+    """
+    cell = min(np.median(np.diff(xs)), np.median(np.diff(ys)))
+    try:
+        seen, _ = _read_placed(_outlines(image, cell), xs, ys, cell)
+    except ValueError:
+        return z
+
+    # Outlines that sort many cells differently show something else than the marks.
+    if ((seen > 0) == (z > 0)).mean() < OUTLINE_ALIKE:
+        return z
+    added = (z <= 0) & (z > -UNSURE) & (seen > OUTLINE_MARK)
+    return np.where(added, HALF_SURE, z)
 
 
 def read_on_grid(image, xs, ys):
@@ -1144,6 +1202,12 @@ def read_on_grid(image, xs, ys):
         factor = MAX_CELL / cell
         small = cv2.resize(image, None, fx=factor, fy=factor, interpolation=cv2.INTER_AREA)
         return read_on_grid(small, (xs + 0.5) * factor - 0.5, (ys + 0.5) * factor - 0.5)
+    z, oddness = _read_placed(image, xs, ys, cell)
+    return _add_outlines(image, xs, ys, z), oddness
+
+
+def _read_placed(image, xs, ys, cell):
+    """Read cells of known places and size from the photo as it is."""
     best = None
     plain = _features(image, cell)
     for sharpen in (False, True):
@@ -1938,7 +2002,7 @@ def main():
                         "tms1400 (also TMS1470, TMS1670), tms1700, tms0980 (also TMS1980, "
                         "TMS0270; 9 bit), myk82 (with --pairs), ucom4, d8041, dmg, msp430, "
                         "mk51, hp35, z8611, mcs6530, kr3600, tms0800 (with --invert), "
-                        "tmc0430 (count its straps in --cols): address order; "
+                        "tmc0430, tms6125, tmc0350 (count their straps in --cols), pic7040: address order; "
                         "solve: find the byte order from --known")
     p.add_argument("--pairs", action="store_true",
                    help="each contact serves the bit above it and the bit below it (MYK-82); "

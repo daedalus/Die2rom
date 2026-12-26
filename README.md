@@ -86,6 +86,14 @@ A cell read as blank whose middle looks like a mark is listed as uncertain, even
 neither. On 24 photos with known contents 131 wrong bits were not listed; this lists 75 of them, 64 on one
 photo, and adds 366 right ones to a list of 1954. The rule was chosen on these photos.
 
+Filters add up only one way. On a photo of a TMC0350 with all 131,072 bits known, reads of the same photo through
+filters found different marks, but averaging them or letting them vote gave more wrong bits (1158 to 1188) than the
+plain read (1051), as did each blur, median, bilateral or contrast filter used in place of it. Dirt hides marks far
+more often than it makes them (1006 missed, 45 false), so the outlines of the photo are read as well, and a doubtful
+blank with the outline of a mark becomes an uncertain mark. That cut
+1051 wrong bits to 747 there, and 338 to 333 on 55 other photos with known contents, where six got better by up to 7
+bits and five worse by up to 3. The thresholds were chosen on these photos. Outlines that differ from the first read on more than 1.5% of cells are ignored.
+
 Several photos of one die, or of two chips with the same ROM, read better together:
 
 ```bash
@@ -168,6 +176,10 @@ from 7 chips, some wrong order had more repeats than the right one. Trace the de
 | `tms0800` | TI TMS0801, TMS0855 calculators, needs `--invert`; TMC0805, without | 55 × 64 | 11 bits |
 | `tmc0430` | TI TMC0430 GROM (TI-99/4A), 16 straps counted as columns | 128 × 400 | 8 bits |
 | `tms6125` | TI CD2610 speech memory (TMS6125), 5 straps counted as columns | 128 × 261 | 8 bits |
+| `tmc0350` | TI TMC0350 speech memory (CD2319), 4 straps counted as columns | 256 × 516 | 8 bits |
+| `pic7040` | GI PIC7040-510 (TMS7040 type), 7 strap rows left out | 256 × 128 | 8 bits |
+
+The PIC7040's contacts zigzag from row to row, which `--sides` cannot read; its layout is for bits read elsewhere.
 
 The TMS1000 order is Sean Riddle's published bit map. The others were worked out from ROMs that match
 [MAME](https://www.mamedev.org/)'s checksums. The MYK-82 order is
@@ -184,6 +196,8 @@ many columns are blank, and `dmg` and `mcs6530` try `8 8` and `16 8` where the f
 where the first grid leaves out marks, as some of these chips have a strap halfway down. The reader takes the rarer kind of cell for the mark; it warns where
 both are about as common, as then all bits may be turned over.
 Where straps are as wide as a column but not evenly spaced, count them in `--cols` and drop them after reading, as `tmc0430` does.
+Where gaps come in two sizes, as on the OKI M5268 (one after every 8 columns, a wider one after every 32), read each block between
+the wide gaps as its own bank, with one `--box` each. Read as one array there, the grid slips and thousands of bits are wrong.
 
 On some chips every contact serves two bits, one above it and one below. Add `--pairs` for those:
 

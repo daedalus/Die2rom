@@ -10,11 +10,11 @@ import pytest
 
 from die2rom import rom
 from die2rom.rom import (ALIKE, CHIP_LAYOUTS, LOCAL_GAIN, N, ODD, PAIR_LAYOUTS, POOR, RELEARN_LIMIT, TMC0430_STRAPS,
-                         TMS6125_STRAPS, UNSURE,
-                         _check_halves, _features, _find_grid, _local_contrast, _outvote_dirt, _relearn, d8041_bytes,
+                         TMC0350_STRAPS, TMS6125_STRAPS, UNSURE,
+                         _add_outlines, _check_halves, _features, _find_grid, _local_contrast, _outvote_dirt, _relearn, d8041_bytes,
                          _file_cells, _tilt, _to_file, code_check, dmg_bytes,
                          flatten, hp35_words, kr3600_words, mcs6530_bytes, mk51_words, msp430_bytes, myk82_words, parse_dump,
-                         parse_known, parse_parity, read_bits, read_pairs, read_rom, read_sides, repair_bits, solve_layout, tmc0430_bytes, tms0800_words, tms0980_words, tms1000_bytes, tms1000c_bytes,
+                         parse_known, parse_parity, pic7040_bytes, read_bits, read_pairs, read_rom, read_sides, repair_bits, solve_layout, tmc0350_bytes, tmc0430_bytes, tms0800_words, tms0980_words, tms1000_bytes, tms1000c_bytes,
                          tms1400_bytes, tms1700_bytes, tms6125_bytes, ucom4_bytes, verilog, z8611_bytes)
 
 
@@ -307,6 +307,8 @@ PLACES = {
                 {0: 1, 47 * 128: 0x40, 6143: 0x80}),
     # Address 0 is at the bottom right; bit 7 is the leftmost block, after the strap at the edge.
     "tms6125": (tms6125_bytes, 4096, [(127, 260), (0, 1), (127, 229)], {0: 1, 31 * 128: 1, 4095: 0x80}),
+    "tmc0350": (tmc0350_bytes, 16384, [(255, 515), (0, 0), (255, 452)], {0: 1, 63 * 256: 1, 16383: 0x80}),
+    "pic7040": (pic7040_bytes, 4096, [(4, 65), (37, 65), (244, 2)], {0: 3, 0xB01: 0x80}),
 }
 
 
@@ -420,6 +422,33 @@ def test_tms6125_needs_the_straps():
         tms6125_bytes(np.zeros((128, 256), bool))
 
 
+def test_tmc0350_needs_the_straps():
+    # Adversarial: 512 columns are the bits alone, whose grid is uneven.
+    with pytest.raises(ValueError, match="tmc0350"):
+        tmc0350_bytes(np.zeros((256, 512), bool))
+
+
+def test_tmc0350_ignores_the_straps():
+    # Falsification: what stands in a strap column is not a bit.
+    bits = np.zeros((256, 516), bool)
+    bits[:, TMC0350_STRAPS] = True
+    assert not tmc0350_bytes(bits).any()
+
+
+def test_pic7040_needs_the_straps_left_out():
+    # Adversarial: with its seven strap rows the array has 263 rows.
+    with pytest.raises(ValueError, match="pic7040"):
+        pic7040_bytes(np.zeros((263, 128), bool))
+
+
+def test_pic7040_keeps_data_bits_apart():
+    # Falsification: each block of 32 rows holds one data bit of every byte and no other.
+    for bit in range(8):
+        bits = np.zeros((256, 128), bool)
+        bits[32 * bit:32 * bit + 32] = True
+        assert (pic7040_bytes(bits) == 1 << bit).all()
+
+
 def test_tms6125_ignores_the_straps():
     # Falsification: whatever a strap looks like, it is no bit.
     bits = np.zeros((128, 261), bool)
@@ -531,7 +560,8 @@ SHAPES = {"tms1000": (64, 128), "tms1000c": (64, 128), "tms1400": (128, 256),
           "ucom4": (128, 128), "d8041": (64, 128), "dmg": (16, 128), "msp430": (64, 128),
           "mk51": (64, 352), "hp35": (32, 80), "z8611": (130, 256),
           "mcs6530": (128, 64), "kr3600": (36, 100), "tms0800": (55, 64),
-          "tmc0430": (128, 400), "tms6125": (128, 261)}
+          "tmc0430": (128, 400), "tms6125": (128, 261),
+          "tmc0350": (256, 516), "pic7040": (256, 128)}
 
 
 @pytest.mark.parametrize("name", CHIP_LAYOUTS)
@@ -550,6 +580,8 @@ def test_chip_layout_uses_every_cell_once(name):
         cells = np.delete(cells, TMC0430_STRAPS, axis=1)
     if name == "tms6125":
         cells = np.delete(cells, TMS6125_STRAPS, axis=1)
+    if name == "tmc0350":
+        cells = np.delete(cells, TMC0350_STRAPS, axis=1)
     assert sorted(found.ravel()) == sorted(cells.ravel())
 
 
@@ -1248,6 +1280,37 @@ def test_reads_marks_with_a_dirty_middle():
     assert dirty.sum() >= 15 and ((z > 0) == bits).all()
 
 
+def _outlined_array():
+    bits = _bits(32, 64, seed=20)
+    xs, ys = 10 + np.arange(64) * 14, 10 + np.arange(32) * 16
+    return bits, _uneven_photo(bits, xs, ys), xs.astype(float), ys.astype(float)
+
+
+def test_outlines_add_hidden_marks():
+    bits, photo, xs, ys = _outlined_array()
+    first = np.where(bits, 1.0, -1.0)
+    hidden = bits & (np.random.default_rng(21).random(bits.shape) < 0.02)
+    first[hidden] = -0.2
+    z = _add_outlines(photo, xs, ys, first)
+    assert hidden.sum() >= 5 and ((z > 0) == bits).all()
+    assert (np.abs(z[hidden]) < UNSURE).all() and (z == first)[~hidden].all()
+
+
+def test_outlines_leave_sure_blanks_alone():
+    # Falsification: a blank that was read clearly stays one, whatever its outline.
+    bits, photo, xs, ys = _outlined_array()
+    first = np.where(bits, 1.0, -1.0)
+    first[tuple(np.argwhere(bits)[5])] = -1
+    assert (_add_outlines(photo, xs, ys, first) == first).all()
+
+
+def test_outlines_that_disagree_add_nothing():
+    # Adversarial: outlines that show something else than the marks must not add any.
+    _, photo, xs, ys = _outlined_array()
+    other = np.where(_bits(32, 64, seed=22), 1.0, -0.2)
+    assert (_add_outlines(photo, xs, ys, other) == other).all()
+
+
 def _dump(bits, layout):
     data = _to_file(bits, layout)
     return f"{zlib.crc32(data):08x}", hashlib.sha1(data).hexdigest()
@@ -1487,3 +1550,11 @@ def test_bad_bank_corners_fail(tmp_path):
         read_rom(tmp_path / "die.png", tmp_path, 16, 32, corners=[first, second[2:4] + second[:2] + second[4:]])
     with pytest.raises(ValueError, match="several banks"):
         read_rom(tmp_path / "die.png", tmp_path, 16, 32, corners=[first, second], also=[("x.png",)])
+
+
+def test_regression_array_too_wide_for_opencv():
+    # OpenCV cannot sample more than 32767 points across; the refit of 516 columns takes 37152.
+    stack = np.random.default_rng(3).random((16, 500, 2), np.float32)
+    xs, ys = np.linspace(4, 495, 4000), np.arange(3) * 4 + 4.0
+    wide = rom._patches(stack, xs, ys, 4).reshape(3, 4000, -1)
+    assert np.array_equal(wide[:, -20:], rom._patches(stack, xs[-20:], ys, 4).reshape(3, 20, -1))
