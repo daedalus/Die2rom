@@ -246,7 +246,28 @@ column layouts of John McMaster's [zorrom](https://github.com/JohnDMcMaster/zorr
 writes the best to `rom.bin` and `rom.v`. `rom.json` lists the top candidates in zorrom's names.
 Each byte is `VALUE` (the next address), `ADDR:VALUE` or `ADDR:VALUE:MASK`. It warns unless exactly
 one layout matches every known bit; add bytes until it does. Scrambled orders such as the TMS1000's
-are not found this way; use the layouts above. `rom_bits.txt` is also valid zorrom input.
+are not found this way; use the layouts above, or learn the order as follows. `rom_bits.txt` is also valid zorrom input.
+
+If the contents of one chip are known, its order can be learned, scrambled or not, and then used on other chips
+with the same array:
+
+```bash
+python -m die2rom.order learn runs/known/rom_bits.txt known.bin --out order.json
+python -m die2rom.order apply runs/other/rom_bits.txt order.json --out other.bin
+```
+
+`--word-bits` sets words other than 8 bits. It finds orders in which each address line flips a fixed set of row and
+column lines, if the array holds nothing but the words: leave out straps, guard columns and spare rows. The number of
+words must be a power of two, from 32 to 16384. With made-up contents and 1% misreads it found 13 of the 20 layouts
+above. `kr3600` and `tms0800` are not of this kind, and `myk82`, `z8611`, `tmc0430`, `tms6125` and `tmc0350` have such extra lines.
+
+On three MOS 6530 dumps, laid out by `mcs6530` with random misreads, the order learned from each read the other two
+without error at up to 3% misreads. At 5% two of the three did, and no order was found from the third. It has not been
+tried on a photo, nor on a chip whose order is unknown.
+
+It warns if the contents leave the order open, as blank halves do, and refuses contents with fewer than 32 words that
+are not blank, because those can match by chance. 8192 bits take about 4 seconds, or 30 if nothing fits; 131,072 bits
+about 80 seconds, or 9 minutes (estimated).
 
 How well it did, against electronic dumps made by Kevin Horton (Kevtris):
 

@@ -17,6 +17,7 @@ writes them as a Verilog ROM.
 |------|-----------|
 | `README.md` | Changing CLI flags, outputs, interpretation rules, known limits, or the photo table. |
 | `die2rom/pipeline.py` | Changing detection, scoring, confidence grading, region merging, or output writing. |
+| `die2rom/order.py` | Changing how an address order is learned from known contents. |
 | `requirements.txt` | Adding or checking runtime dependencies. |
 
 ## Hard Rules
