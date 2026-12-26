@@ -1,5 +1,7 @@
 # die2rom — image-to-circuit reverse-engineering prototype
 
+I, Darío Clavijo can only take credit for prompting several LLMs to make this piece of work.
+
 **Status:** research prototype, not a transistor extractor and not a claim of a recovered circuit.
 The one exception is mask ROM contents; see [Read a mask ROM](#read-a-mask-rom).
 
