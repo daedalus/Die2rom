@@ -8,11 +8,12 @@ import cv2
 import numpy as np
 import pytest
 
-from die2rom.rom import (ALIKE, CHIP_LAYOUTS, LOCAL_GAIN, N, ODD, PAIR_LAYOUTS, POOR, RELEARN_LIMIT, UNSURE,
+from die2rom import rom
+from die2rom.rom import (ALIKE, CHIP_LAYOUTS, LOCAL_GAIN, N, ODD, PAIR_LAYOUTS, POOR, RELEARN_LIMIT, TMC0430_STRAPS, UNSURE,
                          _check_halves, _features, _find_grid, _local_contrast, _outvote_dirt, _relearn, d8041_bytes,
                          _file_cells, _tilt, _to_file, code_check, dmg_bytes,
-                         flatten, hp35_words, mk51_words, msp430_bytes, myk82_words, parse_dump,
-                         parse_known, parse_parity, read_bits, read_pairs, read_rom, read_sides, repair_bits, solve_layout, tms0980_words, tms1000_bytes, tms1000c_bytes,
+                         flatten, hp35_words, kr3600_words, mcs6530_bytes, mk51_words, msp430_bytes, myk82_words, parse_dump,
+                         parse_known, parse_parity, read_bits, read_pairs, read_rom, read_sides, repair_bits, solve_layout, tmc0430_bytes, tms0800_words, tms0980_words, tms1000_bytes, tms1000c_bytes,
                          tms1400_bytes, tms1700_bytes, ucom4_bytes, verilog, z8611_bytes)
 
 
@@ -293,6 +294,16 @@ PLACES = {
     "hp35": (hp35_words, 256, [(0, 0), (31, 79), (1, 1)], {0: 1, 255: 1 << 9, 9: 1}),
     # The first two rows are the maker's test ROM; rows 4 and 5 are swapped.
     "z8611": (z8611_bytes, 4096, [(0, 0), (2, 30), (5, 128 + 1), (4, 0)], {0: 1, 64: 0x10, 96 + 15: 1}),
+    # Bit 0 is the top block of 16 rows; its lower 8 rows run backwards.
+    "mcs6530": (mcs6530_bytes, 1024, [(0, 0), (8, 0), (15, 63), (112, 1)],
+                {0: 1, 15 * 64: 1, 8 * 64 + 63: 1, 1: 0x80}),
+    # Ten words a row, one block of 10 columns per bit.
+    "kr3600": (kr3600_words, 360, [(0, 0), (35, 99), (1, 12)], {0: 1, 359: 1 << 9, 12: 2}),
+    # Address 0 is at the right; the top bit's rows run page 4 to 0, the next bit's 0 to 4.
+    "tms0800": (tms0800_words, 320, [(4, 63), (5, 63), (50, 0)], {0: 0x600, 4 * 64 + 63: 1}),
+    # Page 2 is leftmost in each bit's 48 columns; the last strap splits a group of 24.
+    "tmc0430": (tmc0430_bytes, 6144, [(127, 50), (0, 0), (127, 399)],
+                {0: 1, 47 * 128: 0x40, 6143: 0x80}),
 }
 
 
@@ -320,10 +331,145 @@ def test_z8611_needs_the_test_rows():
         z8611_bytes(np.zeros((128, 256), bool))
 
 
+def test_mcs6530_rejects_a_turned_array():
+    # Adversarial: a photo on its side has as many bits, but they would come out scrambled.
+    with pytest.raises(ValueError, match="mcs6530"):
+        mcs6530_bytes(np.zeros((64, 128), bool))
+
+
+def _grid_read(bits, shift):
+    """A photo, and what a grid that lies shift px beside its columns makes of it."""
+    photo = _uneven_photo(bits, 10 + np.arange(bits.shape[1]) * 10, 10 + np.arange(len(bits)) * 14)
+    stack = _features(photo, 10)
+    xs, ys = 10.0 + np.arange(bits.shape[1]) * 10 + shift, 10.0 + np.arange(len(bits)) * 14
+    _, z, _, oddness = rom._classify_lines(rom._patches(stack, xs, ys, 10), bits.shape)
+    return stack, (0.0, z, xs, ys, oddness, [])
+
+
+def test_regression_grid_half_a_cell_off():
+    # On the edges between cells a mark darkens two of them; TMC0430: 6394 of 7640 known bits were wrong.
+    bits = _bits(32, 64, seed=21)
+    stack, (_, z, xs, *rest) = _grid_read(bits, -5)
+    left = np.pad(bits, ((0, 0), (1, 0)))[:, :-1]
+    best = 0.0, np.where(bits | left, 1.0, -1.0), xs, *rest
+    assert rom._lone(best[1] > 0, 1) < rom.LONE
+    _, z, xs, *_ = rom._step_half(stack, best, 10)
+    assert xs[0] == 10 and ((z > 0) == bits).all()
+
+
+def test_right_grid_does_not_step():
+    # Falsification: a grid on the cells stays where it is.
+    stack, best = _grid_read(_bits(32, 64, seed=22), 0)
+    assert rom._step_half(stack, best, 10) is best
+
+
+def test_paired_columns_do_not_step():
+    # Adversarial: here every run really is two cells long, and half a cell on that does not change.
+    bits = np.repeat(_bits(32, 32, seed=23), 2, axis=1)
+    stack, best = _grid_read(bits, 0)
+    assert rom._lone(best[1] > 0, 1) < rom.LONE
+    assert rom._step_half(stack, best, 10) is best
+
+
+def test_kr3600_rejects_a_missing_mode_row():
+    # Adversarial: one row short would shift every later key by a mode.
+    with pytest.raises(ValueError, match="kr3600"):
+        kr3600_words(np.zeros((35, 100), bool))
+
+
+def test_kr3600_is_not_packed_words():
+    # Falsification: taking each 10 columns as one word is another order.
+    bits = _bits(36, 100, seed=18)
+    packed = bits.reshape(360, 10) @ (1 << np.arange(10))
+    assert (kr3600_words(bits) != packed).any()
+
+
+def test_tms0800_rejects_strap_rows():
+    # Adversarial: the five strap rows counted as bits would shift the words.
+    with pytest.raises(ValueError, match="tms0800"):
+        tms0800_words(np.zeros((60, 64), bool))
+
+
+def test_tms0800_pages_alternate():
+    # Falsification: the pages do not run the same way for every bit.
+    bits = np.zeros((55, 64), bool)
+    bits[::5] = True
+    words = tms0800_words(bits)
+    assert (words[:64] == 0b01010101010).all() and (words[256:] == 0b10101010101).all()
+
+
+def test_tmc0430_needs_the_straps():
+    # Adversarial: 384 columns are the bits alone, whose grid is uneven.
+    with pytest.raises(ValueError, match="tmc0430"):
+        tmc0430_bytes(np.zeros((128, 384), bool))
+
+
+def test_tmc0430_ignores_the_straps():
+    # Falsification: whatever a strap looks like, it is no bit.
+    bits = np.zeros((128, 400), bool)
+    bits[:, list(TMC0430_STRAPS)] = True
+    assert not tmc0430_bytes(bits).any()
+
+
+def _strapped_rows(seed=1):
+    """Rows in fives with a narrow and a wide gap in turn, as on the TMS0855; every other five is nearly blank."""
+    row = np.arange(40)
+    bits = _bits(40, 32, seed=seed)
+    bits[row % 10 >= 5] &= _bits(40, 32, seed=99, share=0.15)[row % 10 >= 5]
+    ys = 8 + row * 10 + (row // 5 + 1) // 2 * 5 + row // 10 * 11
+    return bits, _uneven_photo(bits, 8 + np.arange(32) * 10, ys)
+
+
+def test_row_gap_places_the_rows():
+    bits, photo = _strapped_rows()
+    z, *_ = read_bits(photo, 40, 32, row_gap=(5, 5))
+    assert ((z > 0) == bits).all()
+
+
+def test_rows_slip_without_their_gap():
+    # Falsification: the gap makes the difference; without it 230 of 1280 bits came out wrong.
+    bits, photo = _strapped_rows()
+    z, *_ = read_bits(photo, 40, 32)
+    assert ((z > 0) != bits).mean() > 0.1
+
+
+@pytest.mark.parametrize("gap", [(8, 0), (8, 9)])
+def test_rejects_a_bad_row_gap(gap):
+    # Adversarial: the first gap must lie within the first group.
+    with pytest.raises(ValueError, match="FIRST"):
+        read_bits(_photo(_bits(32, 64)), 32, 64, row_gap=gap)
+
+
+def test_layout_sets_the_row_gap(tmp_path, monkeypatch):
+    # The layout knows its rows' gaps, and the report says which were used.
+    seen = []
+
+    def read(image, rows, cols, column_gap=None, row_gap=None):
+        seen.append(row_gap)
+        return (np.where(_bits(55, 64), 1.0, -1.0), np.arange(64) * 10, np.arange(55) * 10,
+                np.zeros((55, 64)), [])
+
+    monkeypatch.setattr(rom, "read_bits", read)
+    cv2.imwrite(str(tmp_path / "die.png"), np.zeros((550, 640, 3), np.uint8))
+    for given, used in ((None, (5, 5)), ((10, 10), (10, 10))):
+        report = read_rom(tmp_path / "die.png", tmp_path, 55, 64, layout="tms0800", row_gap=given)[2]
+        assert seen[-1] == used and report["row_gap"] == list(used)
+
+
+def test_mcs6530_is_not_a_plain_count():
+    # Falsification: reading the 16 rows of each block straight down gives other bytes.
+    bits = _bits(128, 64, seed=17)
+    plain = np.packbits(bits.reshape(8, 1024), axis=0, bitorder="little")[0]
+    data = mcs6530_bytes(bits)
+    assert (data[:512] == plain[:512]).all() and (data[512:] != plain[512:]).any()
+
+
 SHAPES = {"tms1000": (64, 128), "tms1000c": (64, 128), "tms1400": (128, 256),
           "tms1700": (32, 128), "tms0980": (128, 144), "myk82": (256, 544),
           "ucom4": (128, 128), "d8041": (64, 128), "dmg": (16, 128), "msp430": (64, 128),
-          "mk51": (64, 352), "hp35": (32, 80), "z8611": (130, 256)}
+          "mk51": (64, 352), "hp35": (32, 80), "z8611": (130, 256),
+          "mcs6530": (128, 64), "kr3600": (36, 100), "tms0800": (55, 64),
+          "tmc0430": (128, 400)}
 
 
 @pytest.mark.parametrize("name", CHIP_LAYOUTS)
@@ -338,6 +484,8 @@ def test_chip_layout_uses_every_cell_once(name):
         cells = cells[:, (np.arange(544) % 34 > 0) & (np.arange(544) % 34 < 33)]   # no guards
     if name == "z8611":
         cells = cells[2:]   # no test ROM
+    if name == "tmc0430":
+        cells = np.delete(cells, TMC0430_STRAPS, axis=1)
     assert sorted(found.ravel()) == sorted(cells.ravel())
 
 
@@ -1208,7 +1356,7 @@ def test_known_gap_is_tried_when_marks_are_left_out(tmp_path, monkeypatch, bette
     first, second = (vague, clear) if better else (clear, vague)
     gaps = []
 
-    def read(image, rows, cols, column_gap=None):
+    def read(image, rows, cols, column_gap=None, row_gap=None):
         gaps.append(column_gap)
         return (second if column_gap else first, np.arange(128) * 10, np.arange(16) * 10,
                 np.ones(bits.shape), ["a column gap"])
